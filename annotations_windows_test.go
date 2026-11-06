@@ -337,32 +337,34 @@ func TestDragInFromOutsideAddsNoBlurBox(t *testing.T) {
 	}
 }
 
-func TestBlurDraftUsesDottedOutline(t *testing.T) {
+func TestBlurDraftUsesYellowDashedOutline(t *testing.T) {
 	s := testSelection()
 	s.tool = toolBlur
 	s.drawing = true
 	s.blurDraft = ui.Rect{X: 100, Y: 80, W: 200, H: 120}
 	tt := ui.NewTester(s.view, 400, 300)
 	img := tt.Image()
-	runs, dark := 0, 0
-	wasDark := false
+	runs, lit := 0, 0
+	was := false
+	y := int(s.blurDraft.Y + markWidth/2)
 	for x := 100; x <= 300; x++ {
-		p := img.RGBAAt(x, 80)
-		// Half transparent black over the page: clearly darker than the page.
-		isDark := p.R < 60 && p.G < 60 && p.B < 60
-		if isDark && !wasDark {
+		p := img.RGBAAt(x, y)
+		yellow := p.R > 200 && p.G > 170 && p.B < 90
+		if yellow && !was {
 			runs++
 		}
-		if isDark {
-			dark++
+		if yellow {
+			lit++
 		}
-		wasDark = isDark
+		was = yellow
 	}
-	if dark == 0 {
-		t.Fatal("no dots drawn")
+	if lit == 0 {
+		t.Fatal("no yellow outline drawn")
 	}
-	if runs < 5 {
-		t.Fatalf("outline is not dotted: %d runs over %d dark pixels", runs, dark)
+	// Dashed like the marker: a dash and a gap every markDash+markGap pixels.
+	span := s.blurDraft.W
+	if want := int(span / (markDash + markGap)); runs < want-3 {
+		t.Fatalf("outline is not densely dashed: %d dashes, want about %d", runs, want)
 	}
 }
 

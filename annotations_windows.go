@@ -39,8 +39,11 @@ const (
 )
 
 var (
-	penColor    = ui.RGB(229, 57, 53)
-	markerColor = ui.RGB(229, 57, 53)
+	// blurDraftColor outlines a blur box while it is dragged: bright yellow,
+	// so it is not mistaken for the red marker.
+	blurDraftColor = ui.RGB(255, 214, 0)
+	penColor       = ui.RGB(229, 57, 53)
+	markerColor    = ui.RGB(229, 57, 53)
 )
 
 type annotationKind int
@@ -304,9 +307,9 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 		if s.drawing && s.blurDraft.W > 0 {
 			switch s.tool {
 			case toolBlur:
-				// Dotted, half transparent black: visible on any content without
-				// claiming the area is already blurred.
-				drawDottedRoundedRect(p, s.blurDraft, blurCornerRadius, 1.5, 4, ui.RGBA(0, 0, 0, 128.0/255.0))
+				// The marker's dashed outline in yellow: it shows the area
+				// without claiming it is already blurred.
+				drawDashedRoundedRect(p, s.blurDraft, markCornerRadius, markWidth, markDash, markGap, blurDraftColor)
 			case toolMark:
 				drawDashedRoundedRect(p, s.blurDraft, markCornerRadius, markWidth, markDash, markGap, penColor)
 			}
@@ -453,24 +456,6 @@ func markerDigitLabel(p *ui.Painter, text string, cx, cy, size float32, color ui
 		layout := ui.ShapeText(d.text, font, 0)
 		p.TextLayout(layout, cursor-d.left, top, color)
 		cursor += d.width + gap
-	}
-}
-
-// drawDottedRoundedRect walks the rounded rectangle and paints evenly spaced
-// dots along it, the dotted outline used while a blur box is dragged.
-func drawDottedRoundedRect(p *ui.Painter, r ui.Rect, radius, dotRadius, spacing float32, c ui.Color) {
-	if r.W <= 0 || r.H <= 0 {
-		return
-	}
-	radius = min(radius, min(r.W, r.H)/2)
-	step := 2*dotRadius + spacing
-	perimeter := 2*(r.W+r.H-4*radius) + 2*math.Pi*radius
-	if perimeter <= step {
-		return
-	}
-	for d := float32(0); d < perimeter; d += step {
-		x, y := roundedRectPoint(r, radius, d)
-		p.Fill(ui.Rect{X: x - dotRadius, Y: y - dotRadius, W: 2 * dotRadius, H: 2 * dotRadius}, c, dotRadius)
 	}
 }
 
