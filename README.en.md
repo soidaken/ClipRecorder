@@ -31,7 +31,7 @@ After selecting a region the toolbar offers three annotation tools, all off by d
 - **Pen**: draw freely inside the selection, 5 px crimson.
 - **Blur**: drag a rectangle inside the selection; on release that area is blurred (strength 75).
 - **Number**: click inside the selection to drop 1, 2, 3… in red circles (radius 12 px) with bold white digits.
-- **Region mark**: drag a 6 px red dashed rounded box inside the selection; any number of them.
+- **Region mark**: drag a red rounded box with a fine 3 px dashed outline inside the selection; any number of them.
 
 A confirmed shot looks like a macOS window capture: continuous rounded corners with smooth antialiased edges, a hairline outline and a soft shadow cast downwards. The padding around it stays fully transparent (PNG keeps its alpha) and the shadow scales with the shot, so it floats on any page without a coloured plate. Turn it off with the square icon in the toolbar to copy the raw 1:1 shot.
 

@@ -15,9 +15,13 @@ const (
 	penWidth         = float32(5)
 	markerRadius     = float32(12)
 	blurCornerRadius = float32(8)
-	// markCornerRadius and markWidth shape the red dashed region marker.
+	// markCornerRadius and markWidth shape the red dashed region marker;
+	// markDash and markGap are the length of each dash and of the space
+	// between two, short so the outline reads as a fine dashed line.
 	markCornerRadius = float32(10)
-	markWidth        = float32(6)
+	markWidth        = float32(3)
+	markDash         = float32(8)
+	markGap          = float32(5)
 	// Segoe UI bold digits at this size ink 8px below the layout top and are
 	// 14px tall; centering the layout box would push them low, because the box
 	// also reserves descender space.
@@ -288,7 +292,7 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 					p.ImageRegion(a.blur, src, a.rect, ui.ImageOptions{})
 				})
 			case annotationMark:
-				p.StrokeDashed(a.rect, penColor, markCornerRadius, markWidth)
+				drawDashedRoundedRect(p, a.rect, markCornerRadius, markWidth, markDash, markGap, penColor)
 			case annotationNumber:
 				// Red badge with a bold white number: highest contrast the
 				// selection can carry, readable at a glance.
@@ -304,7 +308,7 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 				// claiming the area is already blurred.
 				drawDottedRoundedRect(p, s.blurDraft, blurCornerRadius, 1.5, 4, ui.RGBA(0, 0, 0, 128.0/255.0))
 			case toolMark:
-				p.StrokeDashed(s.blurDraft, penColor, markCornerRadius, markWidth)
+				drawDashedRoundedRect(p, s.blurDraft, markCornerRadius, markWidth, markDash, markGap, penColor)
 			}
 		}
 	})
@@ -467,6 +471,42 @@ func drawDottedRoundedRect(p *ui.Painter, r ui.Rect, radius, dotRadius, spacing 
 	for d := float32(0); d < perimeter; d += step {
 		x, y := roundedRectPoint(r, radius, d)
 		p.Fill(ui.Rect{X: x - dotRadius, Y: y - dotRadius, W: 2 * dotRadius, H: 2 * dotRadius}, c, dotRadius)
+	}
+}
+
+// drawDashedRoundedRect strokes a dashed outline of width inside r, like a
+// dashed border, with dashes of length dash and gaps of length gap. The
+// painter's own dashes are always about three widths long; this one sets
+// them freely. The spacing is evened out so the outline closes on a whole
+// dash and gap.
+func drawDashedRoundedRect(p *ui.Painter, r ui.Rect, radius, width, dash, gap float32, c ui.Color) {
+	// Centre the stroke on a path inset by half its width, so it covers the
+	// same band a border of that width would.
+	r = ui.Rect{X: r.X + width/2, Y: r.Y + width/2, W: r.W - width, H: r.H - width}
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	radius = max(0, min(radius-width/2, min(r.W, r.H)/2))
+	perimeter := 2*(r.W+r.H-4*radius) + 2*math.Pi*radius
+	count := max(1, int(math.Round(float64(perimeter/(dash+gap)))))
+	scale := perimeter / (float32(count) * (dash + gap))
+	// Line caps reach half a width past both ends of each dash, so the
+	// path is a width shorter than the dash meant to show.
+	dash, step := max(0.5, dash*scale-width), (dash+gap)*scale
+	// Short straight pieces follow the corners closely enough at these sizes.
+	const sample = float32(1.5)
+	for i := 0; i < count; i++ {
+		start := float32(i) * step
+		var path ui.Path
+		x, y := roundedRectPoint(r, radius, start)
+		path.MoveTo(x, y)
+		for d := start + sample; d < start+dash; d += sample {
+			x, y = roundedRectPoint(r, radius, d)
+			path.LineTo(x, y)
+		}
+		x, y = roundedRectPoint(r, radius, start+dash)
+		path.LineTo(x, y)
+		p.StrokePath(&path, width, c)
 	}
 }
 

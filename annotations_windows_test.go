@@ -521,3 +521,46 @@ func hasWhitePixels(tt *ui.Tester, w, h int) bool {
 	}
 	return false
 }
+
+// The region marker is a fine dashed line: about three pixels thick, with a
+// dash and a gap every markDash+markGap pixels along the edge.
+func TestMarkOutlineIsThinAndDenselyDashed(t *testing.T) {
+	box := ui.Rect{X: 20, Y: 20, W: 260, H: 140}
+	im := ui.NewTester(func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGB(255, 255, 255)).Draw(func(p *ui.Painter, r ui.Rect) {
+			drawDashedRoundedRect(p, box, markCornerRadius, markWidth, markDash, markGap, penColor)
+		})
+	}, 300, 180).Image()
+	red := func(x, y int) bool { c := im.RGBAAt(x, y); return c.R > 180 && c.G < 120 }
+	// Along the top edge, between the corners, count the dashes.
+	y := int(box.Y + markWidth/2)
+	dashes, inside := 0, false
+	for x := int(box.X + markCornerRadius); x < int(box.X+box.W-markCornerRadius); x++ {
+		if r := red(x, y); r && !inside {
+			dashes++
+			inside = true
+		} else if !r {
+			inside = false
+		}
+	}
+	span := box.W - 2*markCornerRadius
+	if want := int(span / (markDash + markGap)); dashes < want-1 || dashes > want+2 {
+		t.Fatalf("top edge has %d dashes, want about %d", dashes, want)
+	}
+	// Through a dash, the line is as thick as markWidth.
+	for x := int(box.X + markCornerRadius); x < int(box.X+box.W); x++ {
+		if red(x, y) && red(x+2, y) {
+			thick := 0
+			for yy := int(box.Y) - 2; yy < int(box.Y)+10; yy++ {
+				if red(x+1, yy) {
+					thick++
+				}
+			}
+			if thick < 2 || thick > 4 {
+				t.Fatalf("line is %d px thick, want about %.0f", thick, markWidth)
+			}
+			return
+		}
+	}
+	t.Fatal("no dash found on the top edge")
+}
