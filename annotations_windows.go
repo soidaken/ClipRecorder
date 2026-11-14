@@ -5,6 +5,7 @@ import (
 	"image"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -53,16 +54,20 @@ const (
 	annotationBlur
 	annotationNumber
 	annotationMark
+	annotationText
 )
 
 // annotation is one edit, stored in logical coordinates relative to the
 // desktop, like selection.rect.
 type annotation struct {
-	kind   annotationKind
-	points [][2]float32
-	rect   ui.Rect
-	number int
-	blur   *ui.Bitmap
+	kind     annotationKind
+	points   [][2]float32
+	rect     ui.Rect
+	number   int
+	blur     *ui.Bitmap
+	text     string
+	outside  bool
+	blurArea ui.Rect
 }
 
 type annotationTool int
@@ -73,16 +78,21 @@ const (
 	toolBlur
 	toolNumber
 	toolMark
+	toolText
 )
 
 func (s *selection) setTool(tool annotationTool) {
+	s.commitText()
 	if s.tool == tool {
 		s.tool = toolNone
 	} else {
 		s.tool = tool
 	}
 	s.drawing = false
+	s.textDragging = false
 	s.blurDraft = ui.Rect{}
+	s.blurPending = false
+	s.blurPreview = annotation{}
 	if s.window != nil {
 		s.window.Invalidate()
 	}
@@ -90,8 +100,13 @@ func (s *selection) setTool(tool annotationTool) {
 
 func (s *selection) resetAnnotations() {
 	s.annotations = nil
+	s.textEditing = false
+	s.textDragging = false
+	s.textDraft = ""
 	s.numberCount = 0
 	s.blurDraft = ui.Rect{}
+	s.blurPending = false
+	s.blurPreview = annotation{}
 	s.drawing = false
 }
 
@@ -104,7 +119,38 @@ func (s *selection) insideSelection(x, y float32) bool {
 // handleAnnotationInput turns pointer activity into pen strokes, blur boxes and
 // numbered markers while a tool is active.
 func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
+	if s.tool == toolText && s.textDragging {
+		if !pressed {
+			s.textDragging = false
+			return
+		}
+		a := &s.annotations[s.textDragIndex]
+		w, h := annotationTextSize(a.text)
+		a.rect.X = min(max(x-s.textDragDX, s.rect.X), max(s.rect.X, s.rect.X+s.rect.W-w))
+		a.rect.Y = min(max(y-s.textDragDY, s.rect.Y), max(s.rect.Y, s.rect.Y+s.rect.H-h))
+		return
+	}
 	if fresh && !s.drawing && s.insideSelection(x, y) {
+		if s.tool == toolText {
+			s.commitText()
+			for i := len(s.annotations) - 1; i >= 0; i-- {
+				a := &s.annotations[i]
+				if a.kind != annotationText {
+					continue
+				}
+				w, h := annotationTextSize(a.text)
+				if x >= a.rect.X-2 && x <= a.rect.X+w+2 && y >= a.rect.Y-2 && y <= a.rect.Y+h+2 {
+					s.textDragging, s.textDragIndex = true, i
+					s.textDragDX, s.textDragDY = x-a.rect.X, y-a.rect.Y
+					return
+				}
+			}
+			s.textX = min(x, max(s.rect.X, s.rect.X+s.rect.W-20))
+			s.textY = min(y, max(s.rect.Y, s.rect.Y+s.rect.H-30))
+			s.textEditing = true
+			s.textID++
+			return
+		}
 		s.drawing = true
 		switch s.tool {
 		case toolPen:
@@ -137,8 +183,9 @@ func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
 	switch s.tool {
 	case toolBlur:
 		if s.blurDraft.W >= 8 && s.blurDraft.H >= 8 {
-			s.annotations = append(s.annotations, annotation{kind: annotationBlur, rect: s.blurDraft})
-			s.prepareBlur(&s.annotations[len(s.annotations)-1])
+			s.blurPending = true
+			s.blurPreview = annotation{kind: annotationBlur, rect: s.blurDraft}
+			s.prepareBlur(&s.blurPreview)
 		}
 	case toolMark:
 		// Any number of region markers, each kept where it was drawn.
@@ -147,6 +194,18 @@ func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
 		}
 	}
 	s.blurDraft = ui.Rect{}
+}
+
+// commitText retains the draft as an annotation before changing tools or copying.
+func (s *selection) commitText() {
+	if !s.textEditing {
+		return
+	}
+	if strings.TrimSpace(s.textDraft) != "" {
+		s.annotations = append(s.annotations, annotation{kind: annotationText, text: s.textDraft, rect: ui.Rect{X: s.textX, Y: s.textY}})
+	}
+	s.textDraft = ""
+	s.textEditing = false
 }
 
 func (s *selection) clampToSelection(r ui.Rect) ui.Rect {
@@ -174,9 +233,14 @@ func (s *selection) markerRect(x, y float32) ui.Rect {
 // the UI for hundreds of milliseconds on a 4K capture.
 func (s *selection) prepareBlur(a *annotation) {
 	scale := float32(s.scale)
+	area := a.rect
+	if a.outside {
+		area = s.rect
+	}
+	a.blurArea = area
 	r := image.Rect(
-		int(math.Round(float64(a.rect.X*scale))), int(math.Round(float64(a.rect.Y*scale))),
-		int(math.Round(float64((a.rect.X+a.rect.W)*scale))), int(math.Round(float64((a.rect.Y+a.rect.H)*scale))),
+		int(math.Round(float64(area.X*scale))), int(math.Round(float64(area.Y*scale))),
+		int(math.Round(float64((area.X+area.W)*scale))), int(math.Round(float64((area.Y+area.H)*scale))),
 	).Intersect(s.snapshot.Bounds())
 	if r.Empty() {
 		return
@@ -186,7 +250,7 @@ func (s *selection) prepareBlur(a *annotation) {
 	for y := 0; y < r.Dy(); y++ {
 		copy(crop.Pix[y*crop.Stride:y*crop.Stride+r.Dx()*4], region.Pix[y*region.Stride:y*region.Stride+r.Dx()*4])
 	}
-	sigma := float64(min(r.Dx(), r.Dy())) * blurStrength
+	sigma := float64(min(a.rect.W, a.rect.H)*scale) * blurStrength
 	a.blur = ui.NewBitmap(blurRGBA(crop, sigma))
 }
 
@@ -269,7 +333,7 @@ func clampInt(v, low, high int) int {
 func (s *selection) paintAnnotations(p *ui.Painter) {
 	// The live draft is all there is during the first drag, before anything is
 	// committed, so it has to keep the painter going too.
-	if len(s.annotations) == 0 && !(s.drawing && (s.tool == toolBlur || s.tool == toolMark)) {
+	if len(s.annotations) == 0 && !s.blurPending && !(s.drawing && (s.tool == toolBlur || s.tool == toolMark)) {
 		return
 	}
 	p.Clip(s.rect, 0, func() {
@@ -286,16 +350,12 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 				// stroke smooth without slowing the drawing down.
 				p.StrokePath(smoothStroke(a.points), penWidth, penColor)
 			case annotationBlur:
-				if a.blur == nil {
-					continue
-				}
-				w, h := a.blur.Size()
-				src := ui.Rect{X: 0, Y: 0, W: float32(w), H: float32(h)}
-				p.Clip(a.rect, blurCornerRadius, func() {
-					p.ImageRegion(a.blur, src, a.rect, ui.ImageOptions{})
-				})
+				paintBlur(p, a)
+
 			case annotationMark:
 				drawDashedRoundedRect(p, a.rect, markCornerRadius, markWidth, markDash, markGap, penColor)
+			case annotationText:
+				drawOutlinedAnnotationText(p, a.text, a.rect.X, a.rect.Y, true)
 			case annotationNumber:
 				// Red badge with a bold white number: highest contrast the
 				// selection can carry, readable at a glance.
@@ -303,6 +363,10 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 				p.Fill(a.rect, markerColor, markerRadius)
 				drawMarkerDigits(p, a)
 			}
+		}
+		if s.blurPending {
+			paintBlur(p, s.blurPreview)
+			drawDashedRoundedRect(p, s.blurPreview.rect, markCornerRadius, markWidth, markDash, markGap, blurDraftColor)
 		}
 		if s.drawing && s.blurDraft.W > 0 {
 			switch s.tool {
@@ -315,6 +379,67 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 			}
 		}
 	})
+}
+
+// paintBlur uses the selection-wide blurred image for outside mode, clipped
+// into four rectangles so the chosen interior remains untouched.
+func paintBlur(p *ui.Painter, a annotation) {
+	if a.blur == nil {
+		return
+	}
+	w, h := a.blur.Size()
+	src := ui.Rect{X: 0, Y: 0, W: float32(w), H: float32(h)}
+	draw := func() { p.ImageRegion(a.blur, src, a.blurArea, ui.ImageOptions{}) }
+	if !a.outside {
+		p.Clip(a.rect, blurCornerRadius, draw)
+		return
+	}
+	outer, inner := a.blurArea, a.rect
+	pieces := []ui.Rect{
+		{X: outer.X, Y: outer.Y, W: outer.W, H: inner.Y - outer.Y},
+		{X: outer.X, Y: inner.Y + inner.H, W: outer.W, H: outer.Y + outer.H - inner.Y - inner.H},
+		{X: outer.X, Y: inner.Y, W: inner.X - outer.X, H: inner.H},
+		{X: inner.X + inner.W, Y: inner.Y, W: outer.X + outer.W - inner.X - inner.W, H: inner.H},
+	}
+	for _, r := range pieces {
+		if r.W > 0 && r.H > 0 {
+			p.Clip(r, 0, draw)
+		}
+	}
+}
+
+func (s *selection) toggleBlurPreview() {
+	if !s.blurPending {
+		return
+	}
+	s.blurPreview.outside = !s.blurPreview.outside
+	s.prepareBlur(&s.blurPreview)
+}
+
+func (s *selection) confirmBlurPreview() {
+	if !s.blurPending {
+		return
+	}
+	s.annotations = append(s.annotations, s.blurPreview)
+	s.blurPending = false
+	s.blurPreview = annotation{}
+}
+
+var annotationTextFont = ui.Font{Family: uiFont, Size: 22, Weight: 700}
+
+func annotationTextSize(text string) (float32, float32) {
+	return ui.ShapeText(text, annotationTextFont, 0).Size()
+}
+
+func drawOutlinedAnnotationText(p *ui.Painter, text string, x, y float32, fill bool) {
+	layout := ui.ShapeText(text, annotationTextFont, 0)
+	for i := 0; i < 16; i++ {
+		angle := float64(i) * 2 * math.Pi / 16
+		p.TextLayout(layout, x+2*float32(math.Cos(angle)), y+2*float32(math.Sin(angle)), ui.RGB(0, 0, 0))
+	}
+	if fill {
+		p.TextLayout(layout, x, y, penColor)
+	}
 }
 
 // annotationButton is a square icon toggle; the active tool gets the accent
@@ -350,6 +475,10 @@ func annotationButton(c *ui.Context, tool annotationTool, active bool, badge str
 func drawToolIcon(p *ui.Painter, r ui.Rect, tool annotationTool, color ui.Color) {
 	cx, cy := r.X+r.W/2, r.Y+r.H/2
 	switch tool {
+	case toolText:
+		text := ui.ShapeText("T", ui.Font{Family: "Segoe UI", Size: 20, Weight: 700}, 0)
+		w, h := text.Size()
+		p.TextLayout(text, cx-w/2, cy-h/2, color)
 	case toolPen:
 		var nib ui.Path
 		nib.MoveTo(cx-6.5, cy+6.5).LineTo(cx-5, cy+1).LineTo(cx+3, cy-6.5).LineTo(cx+6.5, cy-3).LineTo(cx-1.5, cy+5).Close()
@@ -392,6 +521,8 @@ func drawToolIcon(p *ui.Painter, r ui.Rect, tool annotationTool, color ui.Color)
 
 func toolLabel(tool annotationTool) string {
 	switch tool {
+	case toolText:
+		return i18n.T("文字")
 	case toolPen:
 		return i18n.T("画笔")
 	case toolBlur:

@@ -72,17 +72,17 @@ func TestShotCardFloatsWithShadowOnly(t *testing.T) {
 func TestPrepareCopyHonoursCardToggle(t *testing.T) {
 	src := solidShot(800, 600, color.RGBA{10, 10, 200, 255})
 	s := &selection{quality: qualityMedium, card: true}
-	if got := prepareCopy(src, s.quality, s.card).Bounds().Dx(); got <= 800 {
+	if got := prepareCopy(src, s.quality, s.card, false).Bounds().Dx(); got <= 800 {
 		t.Fatalf("card must pad the copy: %d", got)
 	}
 	s.card = false
-	if got := prepareCopy(src, s.quality, s.card).Bounds().Dx(); got != 800 {
+	if got := prepareCopy(src, s.quality, s.card, false).Bounds().Dx(); got != 800 {
 		t.Fatalf("without the card the copy must stay 1:1: %d", got)
 	}
 	s.quality = qualityLow
 	s.card = true
 	wide := solidShot(3000, 1000, color.RGBA{10, 10, 200, 255})
-	out := prepareCopy(wide, s.quality, s.card).Bounds()
+	out := prepareCopy(wide, s.quality, s.card, false).Bounds()
 	if out.Dx() <= lowQualityLongestSide || out.Dx() > lowQualityLongestSide+400 {
 		t.Fatalf("low quality card size: %v", out)
 	}
@@ -172,5 +172,64 @@ func TestCornersAreSmoothAndSymmetric(t *testing.T) {
 	}
 	if len(levels) < 10 {
 		t.Fatalf("corner edge has only %d coverage levels", len(levels))
+	}
+}
+
+func TestDarkCardUsesBlackBackgroundAndLightHalo(t *testing.T) {
+	src := solidShot(300, 300, color.RGBA{80, 120, 160, 255})
+	out := prepareCopy(src, qualityMedium, true, true).(*image.RGBA)
+	l := newCardLayout(300, 300)
+	if p := out.RGBAAt(0, 0); p != (color.RGBA{0, 0, 0, 255}) {
+		t.Fatalf("background: %+v", p)
+	}
+	p := out.RGBAAt(out.Bounds().Dx()/2, l.top+300+6)
+	if p.R == 0 || p.R != p.G || p.G != p.B || p.A != 255 {
+		t.Fatalf("halo: %+v", p)
+	}
+	if p := out.RGBAAt(l.left+150, l.top+150); p != (color.RGBA{80, 120, 160, 255}) {
+		t.Fatalf("screenshot changed: %+v", p)
+	}
+	if prepareCopy(src, qualityMedium, false, true) != src {
+		t.Fatal("dark theme should not alter an undecorated shot")
+	}
+}
+
+// The dark glow is the inverse of the light shadow over white, including
+// the downward offset and the fade away from the screenshot.
+func TestDarkGlowInvertsLightShadow(t *testing.T) {
+	src := solidShot(300, 300, color.RGBA{80, 120, 160, 255})
+	light, dark := decorateShotTheme(src, false), decorateShotTheme(src, true)
+	l := newCardLayout(300, 300)
+	x := light.Bounds().Dx() / 2
+	for _, y := range []int{l.top - 8, l.top + 300 + 8, l.top + 300 + 20, l.top + 300 + 35} {
+		a, b := light.RGBAAt(x, y), dark.RGBAAt(x, y)
+		if delta := int(a.A) - int(b.R); delta < -1 || delta > 1 {
+			t.Fatalf("glow should invert shadow at y=%d: light alpha=%d dark=%d", y, a.A, b.R)
+		}
+	}
+	above, below := dark.RGBAAt(x, l.top-8).R, dark.RGBAAt(x, l.top+300+8).R
+	if below <= above {
+		t.Fatalf("downward glow: above=%d below=%d", above, below)
+	}
+	near, far := dark.RGBAAt(x, l.top+300+8).R, dark.RGBAAt(x, l.top+300+35).R
+	if near <= far {
+		t.Fatalf("glow should fade outward: near=%d far=%d", near, far)
+	}
+}
+
+func TestDarkGlowFadesAtCanvasEdge(t *testing.T) {
+	for _, size := range []image.Point{{120, 80}, {500, 320}, {2400, 1500}} {
+		out := decorateShotTheme(solidShot(size.X, size.Y, color.RGBA{30, 90, 140, 255}), true)
+		b := out.Bounds()
+		for x := 0; x < b.Dx(); x++ {
+			if out.RGBAAt(x, 0).R != 0 || out.RGBAAt(x, b.Dy()-1).R != 0 {
+				t.Fatalf("%v glow reaches horizontal edge", size)
+			}
+		}
+		for y := 0; y < b.Dy(); y++ {
+			if out.RGBAAt(0, y).R != 0 || out.RGBAAt(b.Dx()-1, y).R != 0 {
+				t.Fatalf("%v glow reaches vertical edge", size)
+			}
+		}
 	}
 }

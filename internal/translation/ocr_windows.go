@@ -28,7 +28,10 @@ type Word struct {
 }
 
 // OCRLine is a line of words in reading order.
-type OCRLine struct{ Words []Word }
+type OCRLine struct {
+	Words []Word
+	Text  string
+}
 
 // ocrUpscaleLimit is the longest side up to which a selection is enlarged
 // twice before recognition: Windows OCR misreads and skips UI-sized text at
@@ -39,6 +42,25 @@ const ocrUpscaleLimit = 2400
 // pixels. The text only helps to place the model's blocks; the boxes are
 // what the overlay is laid out by.
 func Recognize(ctx context.Context, img *image.RGBA) ([]OCRLine, error) {
+	return recognize(ctx, img, false)
+}
+
+// RecognizeText uses the Windows profile OCR language and keeps native line spacing.
+func RecognizeText(ctx context.Context, img *image.RGBA) (string, error) {
+	lines, err := recognize(ctx, img, true)
+	if err != nil {
+		return "", err
+	}
+	var text []string
+	for _, line := range lines {
+		if t := strings.TrimSpace(line.Text); t != "" {
+			text = append(text, t)
+		}
+	}
+	return strings.Join(text, "\n"), nil
+}
+
+func recognize(ctx context.Context, img *image.RGBA, profile bool) ([]OCRLine, error) {
 	b := img.Bounds()
 	scale := 1.0
 	src := image.Image(img)
@@ -63,6 +85,9 @@ func Recognize(ctx context.Context, img *image.RGBA) ([]OCRLine, error) {
 	// Windows PowerShell carries the WinRT projection the script needs.
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodeCommand(ocrScript))
 	cmd.Env = append(os.Environ(), "CLIPRECORDER_OCR_IMAGE="+f.Name())
+	if profile {
+		cmd.Env = append(cmd.Env, "CLIPRECORDER_OCR_PROFILE=1")
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -79,6 +104,7 @@ func parseOCR(out []byte, scale float64) ([]OCRLine, error) {
 	var result struct {
 		Lines []struct {
 			Words [][]any `json:"words"`
+			Text  string  `json:"text"`
 		} `json:"lines"`
 	}
 	if err := json.Unmarshal(bytes.TrimPrefix(bytes.TrimSpace(out), []byte{0xef, 0xbb, 0xbf}), &result); err != nil {
@@ -86,7 +112,7 @@ func parseOCR(out []byte, scale float64) ([]OCRLine, error) {
 	}
 	var lines []OCRLine
 	for _, l := range result.Lines {
-		var line OCRLine
+		line := OCRLine{Text: l.Text}
 		for _, w := range l.Words {
 			if len(w) != 5 {
 				continue

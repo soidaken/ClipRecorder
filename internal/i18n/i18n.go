@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -117,6 +118,19 @@ func Load() Lang {
 	}
 	current.Store(lang)
 	return lang
+}
+
+// SystemLanguageTag returns the full Windows display language, independent of
+// the application's saved interface language.
+func SystemLanguageTag() string {
+	id, _, _ := getUserDefaultUILanguage.Call()
+	var name [85]uint16
+	proc := syscall.NewLazyDLL("kernel32.dll").NewProc("LCIDToLocaleName")
+	n, _, _ := proc.Call(id, uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)), 0)
+	if n == 0 {
+		return "en"
+	}
+	return syscall.UTF16ToString(name[:])
 }
 
 // System is the language of Windows itself.

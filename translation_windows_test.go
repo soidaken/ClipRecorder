@@ -181,7 +181,7 @@ func TestTranslationSelectionHasNoConfirmButtons(t *testing.T) {
 	img := image.NewRGBA(image.Rect(0, 0, 800, 600))
 	s := &selection{translate: true, desktop: img.Bounds(), snapshot: img, bitmap: ui.NewBitmap(img), scale: 1}
 	tt := ui.NewTester(s.view, 800, 600)
-	if !tt.HasText("拖动框选英文区域，松开后自动翻译 · Esc / 右键取消") {
+	if !tt.HasText("拖动框选文字区域，松开后自动翻译 · Esc / 右键取消") {
 		t.Fatal("translation hint missing")
 	}
 	if tt.HasText("确认") || tt.HasText("开始录制") {
@@ -233,4 +233,50 @@ func solidRGBA(w, h int, c color.RGBA) *image.RGBA {
 		}
 	}
 	return img
+}
+
+func TestTranslationTextPreservesBlockOrder(t *testing.T) {
+	blocks := []translation.Block{{Src: "  Hello  ", Text: "  你好  "}, {Src: "World", Text: "世界"}}
+	if got := translationText(blocks, false); got != "Hello\nWorld" {
+		t.Fatalf("source: %q", got)
+	}
+	if got := translationText(blocks, true); got != "你好\n世界" {
+		t.Fatalf("translation: %q", got)
+	}
+}
+
+func TestTranslationToolbarCopyButtonsVisible(t *testing.T) {
+	a := &app{}
+	o := &translationOverlay{}
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Box(c).Fill().Background(ui.RGB(255, 255, 255)).Children(func() { a.translationToolbarView(c, o, image.Rect(0, 0, 200, 100)) })
+	}, 500, 52)
+	for _, label := range []string{"复制原文", "复制译文", "保存"} {
+		r, ok := tt.Find(label)
+		if ok && label != "保存" {
+			pixel := tt.Image().RGBAAt(int(r.X)-8, int(r.Y+r.H/2))
+			if pixel.G <= pixel.R || pixel.G <= pixel.B || pixel.G > 245 {
+				t.Errorf("%s button should have a visible green background: %+v", label, pixel)
+			}
+		}
+		if !ok || r.W <= 0 || r.X < 0 || r.X+r.W > 500 {
+			t.Errorf("%s outside toolbar: %+v", label, r)
+		}
+	}
+}
+
+func TestTranslationCopyButtonClick(t *testing.T) {
+	clicks := 0
+	tt := ui.NewTester(func(c *ui.Context) {
+		toolTheme(c)
+		if translationCopyButton(c, "复制原文").Clicked() {
+			clicks++
+		}
+	}, 150, 52)
+	if err := tt.Click("复制原文"); err != nil {
+		t.Fatal(err)
+	}
+	if clicks != 1 {
+		t.Fatalf("click count = %d, want 1", clicks)
+	}
 }

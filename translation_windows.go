@@ -30,7 +30,7 @@ type keyDialog struct {
 }
 
 func (a *app) beginTranslate() {
-	if a.selection != nil {
+	if a.selection != nil || a.picker != nil {
 		return
 	}
 	if a.keyDialog != nil {
@@ -101,10 +101,14 @@ const translationBorderWidth = float32(2)
 const translationHint = 3 * time.Second
 
 type translationOverlay struct {
-	window *mygo.Window
-	cancel context.CancelFunc
-	image  *image.RGBA
-	scale  float64
+	window       *mygo.Window
+	toolbar      *mygo.Window
+	message      string
+	messageUntil time.Time
+	saving       bool
+	cancel       context.CancelFunc
+	image        *image.RGBA
+	scale        float64
 	// source is the selection as captured, shown while translating and
 	// while the pointer is held down; result has its English erased and
 	// lines are the Chinese set over it.
@@ -114,6 +118,7 @@ type translationOverlay struct {
 	// reader lists the translation on a plain sheet when it could not be
 	// placed over the screenshot (no Windows OCR, nothing matched).
 	reader []translation.Block
+	blocks []translation.Block
 	status string
 	failed bool
 	shown  time.Time
@@ -152,6 +157,10 @@ func (a *app) startTranslation(img *image.RGBA, screenRect image.Rectangle) {
 	o.scale = windowScale(o.window)
 	o.window.OnClosed(func() {
 		cancel()
+		if o.toolbar != nil {
+			o.toolbar.Close()
+			o.toolbar = nil
+		}
 		mygo.GlobalShortcut.Unregister("Escape")
 		if a.translation == o {
 			a.translation = nil
@@ -164,12 +173,6 @@ func (a *app) startTranslation(img *image.RGBA, screenRect image.Rectangle) {
 	if err := mygo.GlobalShortcut.Register("Escape", func() { a.closeTranslation() }); err != nil {
 		log.Print("注册 Esc 关闭翻译失败: ", err)
 	}
-
-	// Keep both copies next to each other: the source crop and the rendered
-	// translation, told apart by the trailing marker.
-	base := filepath.Join(translationSaveDir(), "translate_"+time.Now().Format("20060102_150405"))
-	originalPath := base + ".jpg"
-	resultPath := base + "_zh.png"
 
 	// Windows OCR finds where every word is while the model reads and
 	// translates; both run at once, so placing the text costs no extra wait.
@@ -187,17 +190,12 @@ func (a *app) startTranslation(img *image.RGBA, screenRect image.Rectangle) {
 		// more pixels only makes the upload slower.
 		payload := modelImage(img)
 		jpegData, err := encodeJPEG(payload)
-		if err == nil {
-			// The crop is saved before the request so a failed translation still
-			// leaves the source image behind.
-			err = os.WriteFile(originalPath, jpegData, 0o644)
-		}
 		var blocks []translation.Block
 		if err == nil {
 			var key string
 			key, err = translation.LoadKey()
 			if err == nil {
-				blocks, err = (translation.Client{}).TranslateImage(ctx, key, jpegData)
+				blocks, err = (translation.Client{}).TranslateImage(ctx, key, jpegData, a.nativeLanguage)
 			}
 		}
 		var erased *image.RGBA
@@ -225,22 +223,132 @@ func (a *app) startTranslation(img *image.RGBA, screenRect image.Rectangle) {
 			}
 			o.apply(blocks, erased, regions)
 			o.window.Invalidate()
-			// Give the overlay a frame to paint, then store exactly what is shown.
-			go func() {
-				time.Sleep(450 * time.Millisecond)
-				mygo.RunOnMain(func() {
-					if a.translation != o {
-						return
-					}
-					shot, shotErr := capture.Snapshot(screenRect)
-					if shotErr == nil {
-						shotErr = writePNG(resultPath, shot)
-					}
-					if shotErr != nil {
-						log.Print("保存翻译结果失败: ", shotErr)
-					}
-				})
-			}()
+			a.showTranslationToolbar(o, screenRect)
+		})
+	}()
+}
+
+// showTranslationToolbar stays outside the result whenever the desktop has room.
+func (a *app) showTranslationToolbar(o *translationOverlay, rect image.Rectangle) {
+	hintWidth := float32(0)
+	for _, label := range []string{"按 ESC 退出"} {
+		w, _ := ui.ShapeText(i18n.T(label), ui.Font{Family: uiFont, Size: 12}, 0).Size()
+		hintWidth = max(hintWidth, w+20)
+	}
+	minWidth := hintWidth + 24 + translationButtonWidth("复制原文", 118) + translationButtonWidth("复制译文", 118) + translationButtonWidth("保存", 86) + 16
+	width := max(int(math.Ceil(float64(minWidth))), int(math.Ceil(float64(rect.Dx())/max(o.scale, 0.01))))
+	height := int(math.Ceil(float64(rect.Dy()) / max(o.scale, 0.01)))
+	o.toolbar = mygo.NewFlyout(mygo.FlyoutOptions{
+		Parent: o.window, Anchor: mygo.Rectangle{Width: width, Height: height},
+		Placement: mygo.PlacementBottomStart, Gap: 6, Width: width, Height: 84,
+		Hidden: true, Content: ui.View(func(c *ui.Context) { a.translationToolbarView(c, o, rect) }),
+	})
+	o.toolbar.ShowInactive()
+}
+
+func translationButtonWidth(label string, minimum float32) float32 {
+	w, _ := ui.ShapeText(i18n.T(label), ui.Font{Family: uiFont, Size: 13, Weight: 500}, 0).Size()
+	return max(minimum, w+36)
+}
+
+// The hint shares the screenshot selection chip; the save control stands alone.
+func (a *app) translationToolbarView(c *ui.Context, o *translationOverlay, rect image.Rectangle) {
+	toolTheme(c)
+	label := i18n.T("按 ESC 退出")
+	layout := ui.ShapeText(label, ui.Font{Family: uiFont, Size: 12}, 0)
+	width, _ := layout.Size()
+	hintChipWithAlpha(c, ui.Rect{X: 0, Y: 12, W: width + 20, H: hintChipHeight}, label, 0.76)
+	ui.Row(c).Absolute().Right(0).Top(8).Gap(8).Children(func() {
+		if translationCopyButton(c, "复制原文").Clicked() {
+			a.copyTranslationText(o, false)
+		}
+		if translationCopyButton(c, "复制译文").Clicked() {
+			a.copyTranslationText(o, true)
+		}
+		if toolButton(c, i18n.T("保存"), true, !o.saving).Width(translationButtonWidth("保存", 86)).Clicked() {
+			a.saveTranslation(o, rect)
+		}
+	})
+	if !o.saving && o.message != "" && time.Now().Before(o.messageUntil) {
+		translationMessage(c, o.message)
+		c.After(time.Until(o.messageUntil))
+	}
+}
+
+func translationCopyButton(c *ui.Context, label string) ui.Element {
+	b := toolButton(c, i18n.T(label), true, true).Width(translationButtonWidth(label, 118))
+	fill := ui.RGB(190, 229, 200)
+	if b.Pressed() {
+		fill = ui.RGB(135, 193, 151)
+	} else if b.Hovered() {
+		fill = ui.RGB(168, 215, 181)
+	}
+	return b.Background(fill).Border(1, ui.RGBA(255, 255, 255, 0.35))
+}
+
+func translationText(blocks []translation.Block, translated bool) string {
+	parts := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		text := block.Src
+		if translated {
+			text = block.Text
+		}
+		if text = strings.TrimSpace(text); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (a *app) copyTranslationText(o *translationOverlay, translated bool) {
+	if a.translation != o {
+		return
+	}
+	if err := copyTextToClipboard(translationText(o.blocks, translated)); err != nil {
+		o.showMessage(i18n.T("复制失败"))
+		log.Print("复制翻译文字失败: ", err)
+	} else {
+		o.showMessage(i18n.T("已复制"))
+	}
+}
+
+func (o *translationOverlay) showMessage(message string) {
+	o.message = message
+	o.messageUntil = time.Now().Add(2 * time.Second)
+	o.toolbar.Invalidate()
+}
+
+func (a *app) saveTranslation(o *translationOverlay, rect image.Rectangle) {
+	if o.saving || a.translation != o {
+		return
+	}
+	o.saving = true
+	o.shown = time.Time{} // Remove the temporary hint from the saved image.
+	o.window.Invalidate()
+	o.toolbar.Invalidate()
+	// Hide the toolbar in case the selection fills the desktop and it overlaps.
+	showWindow := user32.NewProc("ShowWindow")
+	showWindow.Call(o.toolbar.NativeHandle(), 0)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		mygo.RunOnMain(func() {
+			if a.translation != o {
+				return
+			}
+			shot, err := capture.Snapshot(rect)
+			if err == nil {
+				path := filepath.Join(translationSaveDir(), "translate_"+time.Now().Format("20060102_150405.000000000")+"_translated.png")
+				err = writePNG(path, shot)
+			}
+			o.saving = false
+			if err != nil {
+				o.showMessage(i18n.T("保存失败"))
+				log.Print("保存翻译结果失败: ", err)
+			} else {
+				o.showMessage(i18n.T("已保存到下载目录"))
+			}
+			showWindow.Call(o.toolbar.NativeHandle(), 4)
+			o.toolbar.Invalidate()
 		})
 	}()
 }
@@ -249,6 +357,7 @@ func (a *app) startTranslation(img *image.RGBA, screenRect image.Rectangle) {
 // placed, otherwise as a list.
 func (o *translationOverlay) apply(blocks []translation.Block, erased *image.RGBA, regions []translation.Region) {
 	o.status = ""
+	o.blocks = blocks
 	o.shown = time.Now()
 	if erased == nil || len(regions) == 0 {
 		o.reader = blocks
@@ -304,12 +413,25 @@ func (o *translationOverlay) view(c *ui.Context) {
 		case o.failed:
 			translationPill(c, o.status+i18n.T(" · Esc 关闭"), true, ui.Center)
 		case !peek && !o.shown.IsZero() && time.Since(o.shown) < translationHint:
-			// Held back until the result is stored, so the saved copy is clean.
+			// Delay the hint briefly so it does not obscure the new result.
 			if time.Since(o.shown) > 600*time.Millisecond {
 				translationPill(c, i18n.T("按住鼠标查看原文 · Esc 关闭"), false, ui.End)
 			}
 			c.After(100 * time.Millisecond)
 		}
+	})
+}
+
+// translationMessage uses the same chip as the Esc hint, centred over the result.
+func translationMessage(c *ui.Context, text string) {
+	layout := ui.ShapeText(text, ui.Font{Family: uiFont, Size: 12}, 0)
+	w, h := layout.Size()
+	ui.Row(c).Absolute().Left(0).Right(0).Bottom(4).Justify(ui.Center).PassThrough().Children(func() {
+		ui.Box(c).Size(w+20, hintChipHeight).PassThrough().Draw(func(p *ui.Painter, box ui.Rect) {
+			p.Fill(box, ui.RGBA(20, 25, 32, 0.76), 8)
+			p.Stroke(box, ui.RGBA(255, 255, 255, 0.18), 8, 1)
+			p.TextLayout(layout, box.X+10, box.Y+(box.H-h)/2, ui.RGB(255, 255, 255))
+		})
 	})
 }
 
@@ -364,7 +486,7 @@ func (o *translationOverlay) readerView(c *ui.Context) {
 	})
 }
 
-// translationSaveDir is the Downloads folder, so both copies are easy to find.
+// translationSaveDir is the default destination for a manually saved result.
 func translationSaveDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil {

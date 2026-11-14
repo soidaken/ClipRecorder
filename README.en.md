@@ -10,7 +10,7 @@ A native Windows screenshot, screen recorder and region translator that lives in
 
 - **Screenshot**: drag a region and copy it to the clipboard.
 - **Record**: record a region to H.264 / MP4, with system audio and microphone, aspect-ratio presets, frame rate, quality and hardware-encoder options. A "硬编 / 软编" badge on the bitrate line shows which encoder the current parameters will actually use.
-- **Region translate**: drag over English text and it turns into Chinese in place: cards, buttons, backgrounds and icons stay, only the English is erased and the Chinese is set where it was, in its colour, size, weight and alignment, with paragraphs reflowed to their width. A scan band passes over the selection while it is translated; hold the mouse button down on the result to see the source. The overlay has a 2 px frame and closes with `Esc` (even when another window has the focus) or a right click.
+- **Region translate**: select text to translate it automatically. The Windows display language at startup is the default native language: other languages are translated into it, and native-language text into English. The translation is placed over the original where possible. A scan band passes over the selection while it is translated; hold the mouse button down on the result to see the source. The overlay has a 2 px frame and closes with `Esc` (even when another window has the focus) or a right click.
 
 ## Basic usage
 
@@ -18,7 +18,9 @@ A native Windows screenshot, screen recorder and region translator that lives in
 | --- | --- |
 | `Ctrl+I` | Select a region → click the green "确认" button or press `Enter` |
 | `Ctrl+R` | Select a region → set options → click "Start recording" or press `Enter`; drag inside the region to move it as a whole |
-| `Ctrl+T` | Select English text → release to recognize and translate in place |
+| `Ctrl+Q` | Pick a screen color; click to copy HEX, Esc / right click to cancel |
+| `Ctrl+B` | Select text to recognize and copy using local PP-OCR |
+| `Ctrl+T` | Select text → release to recognize the language and translate |
 | `Ctrl+Shift+T` / "Stop" on the floating bar | Stop and save the recording |
 | `Esc` / right click | Cancel the selection |
 
@@ -47,9 +49,9 @@ Recordings are saved to `%USERPROFILE%\Videos\ClipRecorder\`; when a recording f
 
 The first translation asks for a DeepSeek API key, which is then encrypted with Windows DPAPI and stored locally (`%APPDATA%\ClipRecorder\deepseek-key.dat`). The selected screenshot is sent to DeepSeek as JPEG for recognition and translation.
 
-Every selection saves two images to the Downloads folder: `translate_<time>.jpg` is the crop sent to the model, and `translate_<time>_zh.png` is the rendered Chinese result.
+After translation, click Save below the result to save it to Downloads. Press Esc to exit.
 
-Two things run at once: Windows OCR finds every word's exact position locally, and DeepSeek's vision model reads and translates the text paragraph by paragraph. The two are matched on the source text, and size, baseline, text colour, background and alignment are measured on the screenshot's pixels, so the translation lands exactly where the source was. Numbers, dates and addresses that need no translation keep their original pixels. Without an OCR language, or when nothing can be placed, the translation is listed on a plain sheet instead. Before upload the crop is scaled to the resolution the model works at (about 1.7 megapixels) to keep the request small, and any block that still comes back in English is retranslated once in a small text-only request. Installing or upgrading closes a running ClipRecorder, letting an active recording finish saving first.
+Two things run at once: Windows OCR finds every word's exact position locally, and DeepSeek's vision model reads and translates the text paragraph by paragraph. The two are matched on the source text, and size, baseline, text colour, background and alignment are measured on the screenshot's pixels, so the translation lands exactly where the source was. Numbers, dates and addresses that need no translation keep their original pixels. Without an OCR language, or when nothing can be placed, the translation is listed on a plain sheet instead. Before upload the crop is scaled to the resolution the model works at (about 1.7 megapixels) to keep the request small, Windows OCR currently prioritizes English, so other languages may fall back to a list. Installing or upgrading closes a running ClipRecorder, letting an active recording finish saving first.
 
 ## Tech stack
 

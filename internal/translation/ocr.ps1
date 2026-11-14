@@ -19,8 +19,9 @@ try {
     $stream = Await-WinRT ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
     $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
     $bitmap = Await-WinRT ($decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $language = New-Object Windows.Globalization.Language('en-US')
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language)
+    $engine = $null
+    if ($env:CLIPRECORDER_OCR_PROFILE -eq '1') { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+    if ($null -eq $engine) { $language = New-Object Windows.Globalization.Language('en-US'); $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language) }
     if ($null -eq $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
     if ($null -eq $engine) { throw 'Windows OCR language unavailable. Install a language with OCR support in Windows Settings.' }
     $result = Await-WinRT ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
@@ -31,7 +32,7 @@ try {
             $r = $word.BoundingRect
             $words += ,@($word.Text, [Math]::Round($r.X, 1), [Math]::Round($r.Y, 1), [Math]::Round($r.Width, 1), [Math]::Round($r.Height, 1))
         }
-        if ($words.Count -gt 0) { $lines += ,@{ words=$words } }
+        if ($words.Count -gt 0) { $lines += ,@{ words=$words; text=$line.Text } }
     }
     @{ lines=$lines } | ConvertTo-Json -Depth 6 -Compress
 } catch {

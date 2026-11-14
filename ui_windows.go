@@ -180,33 +180,16 @@ func encoderBadge(c *ui.Context, hardware bool, detail string) ui.Element {
 	return b
 }
 
-// cardButton toggles the rounded card look of the confirmed shot: a small
-// square with a page-shaped outline, tinted while it is on.
-func cardButton(c *ui.Context, on bool) ui.Element {
-	b := ui.ButtonBase(c).Size(32, 32).Radius(9).Cursor(ui.CursorPointer).FocusRing(false)
-	fill, edge := ui.Transparent, ui.Transparent
-	color := muted
-	if on {
-		fill, edge, color = ui.RGBA(185, 221, 246, 0.16), ui.RGBA(185, 221, 246, 0.38), ice
-	} else if b.Hovered() {
-		fill = ui.RGBA(255, 255, 255, 0.08)
-	}
-	b.Background(fill).Border(1, edge)
-	b.DrawOver(func(p *ui.Painter, r ui.Rect) {
-		cx, cy := r.X+r.W/2, r.Y+r.H/2
-		outer := ui.Rect{X: cx - 9, Y: cy - 7, W: 18, H: 14}
-		p.Stroke(outer, color, 3, 1.4)
-		p.Stroke(ui.Rect{X: cx - 5.5, Y: cy - 4, W: 11, H: 8}, color, 2, 1.2)
-	})
-	return b
-}
-
 // pathCheckbox is the small "复制路径" toggle of the shot toolbar. It starts
 // ticked, so text-only inputs get the path; untick it for apps like WPS that
 // paste the path instead of the picture whenever text is on the clipboard.
 func pathCheckbox(c *ui.Context, checked *bool) {
+	shotCheckbox(c, checked, i18n.T("复制路径"))
+}
+
+func shotCheckbox(c *ui.Context, checked *bool, label string) {
 	row := ui.CheckboxBase(c, checked).Height(32).Gap(6).Padding(0, 9).
-		Radius(8).Cursor(ui.CursorPointer).FocusRing(false).Shrink(0).Label(i18n.T("复制路径"))
+		Radius(8).Cursor(ui.CursorPointer).FocusRing(false).Shrink(0).Label(label)
 	on := *checked
 	fill, edge := ui.RGBA(255, 255, 255, 0.03), ui.RGBA(255, 255, 255, 0.08)
 	if on {
@@ -232,6 +215,6 @@ func pathCheckbox(c *ui.Context, checked *bool) {
 		if on {
 			color = ice
 		}
-		ui.Text(c, i18n.T("复制路径")).FontSize(11.5).TextColor(color).PassThrough()
+		ui.Text(c, label).FontSize(11.5).TextColor(color).PassThrough()
 	})
 }

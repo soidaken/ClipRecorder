@@ -62,15 +62,20 @@ type Region struct {
 func Plan(img *image.RGBA, blocks []Block, lines []OCRLine) (*image.RGBA, []Region) {
 	segments := assign(blocks, lines)
 	var regions []Region
-	for block, segs := range groupByBlock(segments) {
-		segs = joinRows(segs)
-		b := blocks[block]
+	grouped := groupByBlock(segments)
+	for block, b := range blocks {
 		if sameText(b.Src, b.Text) {
 			continue
 		}
+		segs := joinRows(grouped[block])
+		if len(segs) == 0 {
+			return nil, nil
+		}
 		for _, cluster := range clusters(segs) {
-			if covered(cluster, b.Src) < 0.5 && len(normalize(b.Src)) > 20 {
-				continue // a stray piece of a long paragraph
+			// Incomplete OCR leaves source pixels that would clash with the new text.
+			// Show the complete translation in the reader instead of a partial overlay.
+			if covered(cluster, b.Src) < 0.85 {
+				return nil, nil
 			}
 			regions = append(regions, measure(img, b, block, cluster))
 		}
@@ -415,7 +420,7 @@ func alignment(img *image.RGBA, l Line, bg color.RGBA) (Align, float64, float64)
 // eraseBox is the area cleared for a line: the words plus room for the
 // ascenders, descenders and antialiasing their boxes leave out.
 func eraseBox(l Line) image.Rectangle {
-	pad := max(1.5, 0.12*l.Em)
+	pad := max(2, 0.18*l.Em)
 	return image.Rect(
 		int(math.Floor(l.Box.X0-pad)),
 		int(math.Floor(min(l.Box.Y0, l.Baseline-0.8*l.Em)-pad)),

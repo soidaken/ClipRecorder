@@ -22,39 +22,50 @@ import (
 )
 
 type selection struct {
-	app                *app
-	window             *mygo.Window
-	record             bool
-	translate          bool
-	aspect             int
-	desktop            image.Rectangle
-	snapshot           *image.RGBA
-	bitmap             *ui.Bitmap
-	scale              float64
-	anchorX, anchorY   float32
-	rect               ui.Rect
-	dragging, selected bool
-	options            recording.Options
-	fpsIndex           int
-	hardwareChecked    bool
-	hardwareNames      []string
-	hardwareError      error
-	probeParams        encoderParams
-	probeRevision      uint64
-	probeRunning       bool
-	probeTimer         *time.Timer
-	tool               annotationTool
-	annotations        []annotation
-	numberCount        int
-	drawing            bool
-	blurDraft          ui.Rect
-	capturing          bool
-	quality            shotQuality
-	card               bool
-	copyPath           bool
-	pointerDown        bool
-	moving             bool
-	moveDX, moveDY     float32
+	app                    *app
+	window                 *mygo.Window
+	record                 bool
+	translate              bool
+	ocr                    bool
+	aspect                 int
+	desktop                image.Rectangle
+	snapshot               *image.RGBA
+	bitmap                 *ui.Bitmap
+	scale                  float64
+	anchorX, anchorY       float32
+	rect                   ui.Rect
+	dragging, selected     bool
+	options                recording.Options
+	fpsIndex               int
+	hardwareChecked        bool
+	hardwareNames          []string
+	hardwareError          error
+	probeParams            encoderParams
+	probeRevision          uint64
+	probeRunning           bool
+	probeTimer             *time.Timer
+	tool                   annotationTool
+	annotations            []annotation
+	numberCount            int
+	drawing                bool
+	textEditing            bool
+	textDraft              string
+	textX, textY           float32
+	textID                 int
+	textDragging           bool
+	textDragIndex          int
+	textDragDX, textDragDY float32
+	blurDraft              ui.Rect
+	blurPending            bool
+	blurPreview            annotation
+	capturing              bool
+	quality                shotQuality
+	card                   bool
+	darkCard               bool
+	copyPath               bool
+	pointerDown            bool
+	moving                 bool
+	moveDX, moveDY         float32
 }
 
 type encoderParams struct {
@@ -162,6 +173,7 @@ func (s *selection) encodingStatus() string {
 
 func (s *selection) view(c *ui.Context) {
 	toolTheme(c)
+	wasEditing := s.textEditing
 	if s.capturing {
 		// Copying: draw only the frozen screen and the edits, so the capture
 		// holds no border, size chip or toolbar. Esc and right click are
@@ -174,8 +186,14 @@ func (s *selection) view(c *ui.Context) {
 		return
 	}
 	if c.Shortcut(0, ui.KeyEscape) {
-		s.window.Close()
-		return
+		if s.blurPending {
+			s.blurPending = false
+			s.blurPreview = annotation{}
+			c.Invalidate()
+		} else {
+			s.window.Close()
+			return
+		}
 	}
 	root := ui.Box(c).Fill().Cursor(ui.CursorCrosshair)
 	x, y, over := root.PointerPosition()
@@ -203,8 +221,10 @@ func (s *selection) view(c *ui.Context) {
 			s.rect.X = min(max(0, x-s.moveDX), max(0, width-s.rect.W))
 			s.rect.Y = min(max(0, y-s.moveDY), max(0, height-s.rect.H))
 		}
-	} else if s.selected && s.tool != toolNone && s.insideSelection(x, y) {
+	} else if s.selected && s.tool != toolNone && !s.blurPending && (s.textDragging || s.insideSelection(x, y)) {
 		s.handleAnnotationInput(x, y, pressed, fresh)
+	} else if s.blurPending {
+		// A blur preview must be confirmed before starting another annotation.
 	} else if s.dragging {
 		if pressed {
 			s.rect = ui.Rect{X: min(s.anchorX, x), Y: min(s.anchorY, y), W: abs(s.anchorX - x), H: abs(s.anchorY - y)}
@@ -215,6 +235,10 @@ func (s *selection) view(c *ui.Context) {
 				s.applyAspect()
 				if s.translate && s.app != nil {
 					s.app.translateSelection(s)
+					return
+				}
+				if s.ocr && s.app != nil {
+					s.app.recognizeSelection(s)
 					return
 				}
 			}
@@ -279,7 +303,10 @@ func (s *selection) view(c *ui.Context) {
 			if !s.dragging && !s.record {
 				text := i18n.T("拖动框选截图区域，松开后确认复制 · Esc / 右键取消")
 				if s.translate {
-					text = i18n.T("拖动框选英文区域，松开后自动翻译 · Esc / 右键取消")
+					text = i18n.T("拖动框选文字区域，松开后自动翻译 · Esc / 右键取消")
+				}
+				if s.ocr {
+					text = i18n.T("拖动框选文字区域，松开后识别并复制 · Esc / 右键取消")
 				}
 				bottom := float32(24)
 				ui.Row(c).Absolute().Bottom(bottom).Left(0).Right(0).Center().PassThrough().Children(func() {
@@ -294,7 +321,7 @@ func (s *selection) view(c *ui.Context) {
 			}
 			return
 		}
-		if s.translate {
+		if s.translate || s.ocr {
 			return
 		}
 		if s.record {
@@ -307,7 +334,7 @@ func (s *selection) view(c *ui.Context) {
 			s.recordControls(c, bx, by, panelWidth)
 			return
 		}
-		panelWidth := min(float32(520), width-16)
+		panelWidth := min(float32(760), width-16)
 		bx := max(float32(8), min(width-panelWidth-8, s.rect.X+s.rect.W-panelWidth))
 		by := s.rect.Y + s.rect.H + 10
 		if by+54 > height {
@@ -318,7 +345,7 @@ func (s *selection) view(c *ui.Context) {
 		hint := s.hintChipAt(bx, by)
 
 		glassPanel(ui.Row(c).Absolute().Left(bx).Top(by).Size(panelWidth, 54).Padding(9).Gap(6)).Children(func() {
-			for _, tool := range []annotationTool{toolPen, toolBlur, toolNumber, toolMark} {
+			for _, tool := range []annotationTool{toolPen, toolBlur, toolNumber, toolMark, toolText} {
 				badge := ""
 				if tool == toolNumber && s.numberCount > 0 {
 					badge = strconv.Itoa(s.numberCount)
@@ -329,19 +356,46 @@ func (s *selection) view(c *ui.Context) {
 			}
 			ui.Box(c).Size(1, 20).Shrink(0).Background(ui.RGBA(255, 255, 255, 0.14))
 			qualityControl(c, &s.quality)
-			if cardButton(c, s.card).Label(i18n.T("截图圆角阴影")).Clicked() {
-				s.card = !s.card
-			}
+			shotCheckbox(c, &s.card, i18n.T("圆角 + 悬浮"))
+			shotCheckbox(c, &s.darkCard, i18n.T("黑色主题"))
 			pathCheckbox(c, &s.copyPath)
-			if confirmButton(c, i18n.T("确认"), true).Grow(1).Clicked() {
+			if confirmButton(c, i18n.T("确认"), !s.blurPending).Grow(1).Clicked() {
 				s.confirm()
 			}
 		})
+		if s.blurPending {
+			box := s.blurPreview.rect
+			barW, barH := float32(146), float32(44)
+			px := max(float32(4), min(width-barW-4, box.X+box.W-barW))
+			py := box.Y + box.H + 6
+			if py+barH > height-4 {
+				py = max(float32(4), box.Y-barH-6)
+			}
+			glassPanel(ui.Row(c.Key("blur-actions")).Absolute().Left(px).Top(py).Size(barW, barH).Padding(4).Gap(4)).Children(func() {
+				if toolButton(c, i18n.T("切换"), false, true).Grow(1).Clicked() {
+					s.toggleBlurPreview()
+				}
+				if toolButton(c, i18n.T("确认"), true, true).Grow(1).Clicked() {
+					s.confirmBlurPreview()
+				}
+			})
+		}
+		if s.textEditing {
+			inputWidth := max(float32(20), s.rect.X+s.rect.W-s.textX)
+			_, textHeight := annotationTextSize("文字")
+			input := ui.TextInputBase(c.Key(fmt.Sprintf("annotation-text-%d", s.textID)), &s.textDraft).Absolute().Left(s.textX).Top(s.textY).Width(inputWidth).Height(textHeight).Font(uiFont).FontSize(22).FontWeight(700).TextColor(penColor).AutoFocus()
+			input.Draw(func(p *ui.Painter, r ui.Rect) {
+				p.Clip(s.rect, 0, func() { drawOutlinedAnnotationText(p, s.textDraft, r.X, r.Y, false) })
+			})
+			if input.Submitted() {
+				s.commitText()
+			}
+		}
 		// Drawn last so it stays readable when a small selection makes the
 		// toolbar and the hint share the same band.
-		s.hintChip(c, hint)
+		hintChip(c, hint, i18n.T("Esc 取消"))
 	})
-	if s.selected && !s.translate && c.Shortcut(0, ui.KeyEnter) {
+	if s.selected && !s.translate && !wasEditing && !s.blurPending && c.Shortcut(0, ui.KeyEnter) {
 		s.confirm()
 	}
 }
@@ -359,6 +413,10 @@ func (s *selection) physicalRect() image.Rectangle {
 	return r.Intersect(s.snapshot.Bounds())
 }
 func (s *selection) confirm() {
+	if s.blurPending {
+		return
+	}
+	s.commitText()
 	if s.app.selection != s || !s.selected {
 		return
 	}
@@ -417,9 +475,9 @@ func (s *selection) copyAnnotated(rect image.Rectangle) {
 func (s *selection) copyImage(img image.Image) {
 	// The card look of a large shot takes a moment, so it runs with the
 	// encoding off the main thread: the UI stays responsive meanwhile.
-	quality, card, copyPath := s.quality, s.card, s.copyPath
+	quality, card, darkCard, copyPath := s.quality, s.card, s.darkCard, s.copyPath
 	go func() {
-		copied := prepareCopy(img, quality, card)
+		copied := prepareCopy(img, quality, card, darkCard)
 		var out bytes.Buffer
 		if err := png.Encode(&out, copied); err != nil {
 			s.app.notify(i18n.T("截图复制失败"), err.Error())
@@ -581,15 +639,18 @@ func hintChipWidth() float32 {
 // hintChip shows "Esc 取消" on one fixed dark chip. Blending the frozen page
 // into it made it look like a light plate on white pages and like glass on
 // dark ones; a constant colour reads the same everywhere.
-func (s *selection) hintChip(c *ui.Context, r ui.Rect) {
-	text := i18n.T("Esc 取消")
+func hintChip(c *ui.Context, r ui.Rect, text string) {
+	hintChipWithAlpha(c, r, text, 0.92)
+}
+
+func hintChipWithAlpha(c *ui.Context, r ui.Rect, text string, alpha float32) {
 	font := ui.Font{Family: uiFont, Size: 12}
 	layout := ui.ShapeText(text, font, 0)
 	_, textH := layout.Size()
 	padding := float32(10)
 	chip := ui.Box(c).Absolute().Left(r.X).Top(r.Y).Size(r.W, r.H).PassThrough()
 	chip.Draw(func(p *ui.Painter, box ui.Rect) {
-		p.Fill(box, ui.RGBA(20, 25, 32, 0.92), 8)
+		p.Fill(box, ui.RGBA(20, 25, 32, alpha), 8)
 		p.Stroke(box, ui.RGBA(255, 255, 255, 0.18), 8, 1)
 		p.TextLayout(layout, box.X+padding, box.Y+(box.H-textH)/2, ui.RGB(255, 255, 255))
 	})

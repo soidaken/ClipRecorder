@@ -135,6 +135,34 @@ func TestPlanErasesSourceAndMeasuresIt(t *testing.T) {
 	}
 }
 
+func TestPlanErasesWholeSourceForShortTranslation(t *testing.T) {
+	source := line(20, 40, "A", "very", "long", "source", "sentence")
+	img := page(400, 100, color.RGBA{A: 255}, source)
+	erased, regions := Plan(img, []Block{{Src: "A very long source sentence", Text: "短"}}, []OCRLine{source})
+	if len(regions) != 1 {
+		t.Fatalf("missing region: %+v", regions)
+	}
+	for _, w := range source.Words {
+		for y := int(w.Y); y < int(w.Y+w.H); y++ {
+			for x := int(w.X); x < int(w.X+w.W); x++ {
+				if erased.RGBAAt(x, y) != (color.RGBA{255, 255, 255, 255}) {
+					t.Fatalf("source remains at %d,%d", x, y)
+				}
+			}
+		}
+	}
+}
+
+func TestPlanFallsBackWhenSourceIsMissing(t *testing.T) {
+	source := line(20, 40, "A", "very", "long", "source", "sentence")
+	img := page(400, 100, color.RGBA{A: 255}, source)
+	partial := OCRLine{Words: source.Words[:2]}
+	erased, regions := Plan(img, []Block{{Src: "A very long source sentence", Text: "短"}}, []OCRLine{partial})
+	if erased != nil || len(regions) != 0 {
+		t.Fatal("incomplete source must not be partially overlaid")
+	}
+}
+
 func TestPlanLeavesUntranslatedTextAlone(t *testing.T) {
 	l := line(20, 40, "2026-10-31")
 	img := page(200, 80, color.RGBA{A: 255}, l)
@@ -202,5 +230,12 @@ func TestParseOCRScalesBackAndSkipsBadWords(t *testing.T) {
 	}
 	if w := lines[0].Words[0]; w.X != 7 || w.Y != 125 || w.W != 28 || w.H != 9 {
 		t.Fatalf("coordinates not scaled back: %+v", w)
+	}
+}
+
+func TestParseOCRKeepsNativeLineText(t *testing.T) {
+	lines, err := parseOCR([]byte(`{"lines":[{"text":"你好世界 Hello","words":[["你好",1,2,10,10],["Hello",12,2,20,10]]}]}`), 1)
+	if err != nil || len(lines) != 1 || lines[0].Text != "你好世界 Hello" {
+		t.Fatalf("native text lost: %+v %v", lines, err)
 	}
 }

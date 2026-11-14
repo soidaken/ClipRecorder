@@ -74,24 +74,21 @@ func TestPenCollectsStrokePoints(t *testing.T) {
 	}
 }
 
-func TestBlurBoxIsAddedOnRelease(t *testing.T) {
+func TestBlurBoxRequiresConfirmation(t *testing.T) {
 	s := testSelection()
 	s.tool = toolBlur
 	s.handleAnnotationInput(120, 90, true, true)
 	s.handleAnnotationInput(260, 180, true, true)
-	if len(s.annotations) != 0 {
-		t.Fatal("blur must not apply before release")
-	}
 	s.handleAnnotationInput(260, 180, false, false)
-	if len(s.annotations) != 1 || s.annotations[0].kind != annotationBlur {
-		t.Fatalf("blur box missing: %+v", s.annotations)
+	if len(s.annotations) != 0 || !s.blurPending || s.blurPreview.blur == nil {
+		t.Fatal("blur should be previewed before confirmation")
 	}
-	if s.annotations[0].blur == nil {
-		t.Fatal("blurred bitmap not prepared")
-	}
-	box := s.annotations[0].rect
-	if box.W != 140 || box.H != 90 {
+	if box := s.blurPreview.rect; box.W != 140 || box.H != 90 {
 		t.Fatalf("blur box = %+v", box)
+	}
+	s.confirmBlurPreview()
+	if s.blurPending || len(s.annotations) != 1 || s.annotations[0].kind != annotationBlur {
+		t.Fatal("blur not committed")
 	}
 }
 
@@ -250,6 +247,7 @@ func TestBlurBoxHasRoundedCorners(t *testing.T) {
 	s.handleAnnotationInput(120, 90, true, true)
 	s.handleAnnotationInput(260, 190, true, true)
 	s.handleAnnotationInput(260, 190, false, false)
+	s.confirmBlurPreview()
 	box := s.annotations[0].rect
 	tt := ui.NewTester(s.view, 400, 300)
 	// The center is blurred, so the checker loses its contrast.
@@ -565,4 +563,188 @@ func TestMarkOutlineIsThinAndDenselyDashed(t *testing.T) {
 		}
 	}
 	t.Fatal("no dash found on the top edge")
+}
+
+func TestTextAnnotationInputAndRendering(t *testing.T) {
+	s := testSelection()
+	s.tool = toolText
+	tt := ui.NewTester(s.view, 400, 300)
+	tt.ClickAt(100, 100)
+	if !s.textEditing {
+		t.Fatal("click should open text input")
+	}
+	tt.Type("你好 Text")
+	tt.Key(0, ui.KeyEnter)
+	if s.textEditing || len(s.annotations) != 1 || s.annotations[0].text != "你好 Text" {
+		t.Fatalf("text not committed: %+v %q", s.annotations, s.textDraft)
+	}
+	s.capturing = true
+	im := ui.NewTester(s.view, 400, 300).Image()
+	red, black := 0, 0
+	for y := 100; y < 135; y++ {
+		for x := 98; x < 210; x++ {
+			p := im.RGBAAt(x, y)
+			if p.R > 150 && p.G < 100 && p.B < 100 {
+				red++
+			}
+			if p.R < 12 && p.G < 12 && p.B < 12 {
+				black++
+			}
+		}
+	}
+	if red == 0 || black == 0 {
+		t.Fatalf("missing red glyphs or black outline: red=%d black=%d", red, black)
+	}
+}
+
+func TestTextDraftCommitsOnToolChange(t *testing.T) {
+	s := testSelection()
+	s.tool = toolText
+	s.handleAnnotationInput(100, 100, true, true)
+	s.textDraft = "标注"
+	s.setTool(toolPen)
+	if s.textEditing || len(s.annotations) != 1 || s.annotations[0].text != "标注" {
+		t.Fatalf("draft lost on tool change: %+v", s.annotations)
+	}
+}
+
+func TestTextPreviewAndDrag(t *testing.T) {
+	s := testSelection()
+	s.tool = toolText
+	tt := ui.NewTester(s.view, 400, 300)
+	tt.ClickAt(100, 100)
+	tt.Type("测试")
+	preview := tt.Image()
+	red, black := 0, 0
+	for y := 100; y < 135; y++ {
+		for x := 100; x < 155; x++ {
+			p := preview.RGBAAt(x, y)
+			if p.R > 150 && p.G < 100 && p.B < 100 {
+				red++
+			}
+			if p.R < 12 && p.G < 12 && p.B < 12 {
+				black++
+			}
+		}
+	}
+	if red == 0 || black == 0 {
+		t.Fatalf("preview missing styled text: red=%d black=%d", red, black)
+	}
+	tt.Key(0, ui.KeyEnter)
+	if len(s.annotations) != 1 {
+		t.Fatal("text not committed")
+	}
+	tt.Press(110, 110)
+	tt.Move(160, 140)
+	tt.Release(160, 140)
+	if s.annotations[0].rect.X != 150 || s.annotations[0].rect.Y != 130 || s.textEditing {
+		t.Fatalf("text did not move: %+v editing=%v", s.annotations[0].rect, s.textEditing)
+	}
+}
+
+func TestRoundedShadowCheckbox(t *testing.T) {
+	s := &selection{desktop: image.Rect(0, 0, 900, 600), snapshot: solidShot(900, 600, color.RGBA{255, 255, 255, 255}), scale: 1, selected: true, rect: ui.Rect{X: 60, Y: 60, W: 700, H: 400}, card: true}
+	s.bitmap = ui.NewBitmap(s.snapshot)
+	tt := ui.NewTester(s.view, 900, 600)
+	if !tt.HasText("圆角 + 悬浮") {
+		t.Fatal("checkbox label missing")
+	}
+	if err := tt.Click("圆角 + 悬浮"); err != nil {
+		t.Fatal(err)
+	}
+	if s.card {
+		t.Fatal("checkbox should disable rounded shadow")
+	}
+	if err := tt.Click("圆角 + 悬浮"); err != nil {
+		t.Fatal(err)
+	}
+	if !s.card {
+		t.Fatal("checkbox should enable rounded shadow")
+	}
+}
+
+func TestBlurSwitchAndConfirm(t *testing.T) {
+	s := testSelection()
+	for y := 0; y < 300; y++ {
+		for x := 0; x < 400; x++ {
+			v := uint8(0)
+			if (x/4+y/4)%2 == 0 {
+				v = 255
+			}
+			s.snapshot.SetRGBA(x, y, color.RGBA{v, v, v, 255})
+		}
+	}
+	s.bitmap = ui.NewBitmap(s.snapshot)
+	s.tool = toolBlur
+	tt := ui.NewTester(s.view, 400, 300)
+	tt.Press(120, 90)
+	tt.Move(260, 190)
+	tt.Release(260, 190)
+	if !s.blurPending || len(s.annotations) != 0 || !tt.HasText("切换") {
+		t.Fatal("preview controls missing")
+	}
+	if err := tt.Click("切换"); err != nil {
+		t.Fatal(err)
+	}
+	if !s.blurPreview.outside || len(s.annotations) != 0 {
+		t.Fatal("switch should preview outside only")
+	}
+	im := tt.Image()
+	inside := im.RGBAAt(160, 120)
+	outside := im.RGBAAt(80, 70)
+	if inside.R < 230 || outside.R < 80 || outside.R > 175 {
+		t.Fatalf("inside/outside preview incorrect: %v / %v", inside, outside)
+	}
+	tt.ClickAt(220, 217)
+	if s.blurPending || len(s.annotations) != 1 || !s.annotations[0].outside {
+		t.Fatalf("outside blur not confirmed: %+v", s.annotations)
+	}
+	s.capturing = true
+	im = ui.NewTester(s.view, 400, 300).Image()
+	inside = im.RGBAAt(160, 120)
+	outside = im.RGBAAt(80, 70)
+	if inside.R < 230 || outside.R < 80 || outside.R > 175 {
+		t.Fatalf("saved view differs: %v / %v", inside, outside)
+	}
+}
+
+func TestDarkThemeCheckboxStartsOff(t *testing.T) {
+	s := &selection{desktop: image.Rect(0, 0, 1100, 700), snapshot: solidShot(1100, 700, color.RGBA{255, 255, 255, 255}), scale: 1, selected: true, rect: ui.Rect{X: 100, Y: 80, W: 850, H: 480}, card: true}
+	s.bitmap = ui.NewBitmap(s.snapshot)
+	tt := ui.NewTester(s.view, 1100, 700)
+	if s.darkCard || !tt.HasText("黑色主题") {
+		t.Fatal("dark theme should be visible and off")
+	}
+	if err := tt.Click("黑色主题"); err != nil {
+		t.Fatal(err)
+	}
+	if !s.darkCard {
+		t.Fatal("dark theme did not turn on")
+	}
+}
+
+func TestEscapeCancelsOnlyPendingBlur(t *testing.T) {
+	s := testSelection()
+	s.annotations = append(s.annotations, annotation{kind: annotationNumber, number: 1, rect: ui.Rect{X: 70, Y: 60, W: 24, H: 24}})
+	s.tool = toolBlur
+	tt := ui.NewTester(s.view, 400, 300)
+	tt.Press(120, 90)
+	tt.Move(260, 190)
+	tt.Release(260, 190)
+	if !s.blurPending {
+		t.Fatal("blur preview missing")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if s.blurPending || len(s.annotations) != 1 || s.annotations[0].kind != annotationNumber || !s.selected || s.tool != toolBlur {
+		t.Fatalf("escape must only cancel pending blur: %+v", s)
+	}
+	if tt.HasText("切换") {
+		t.Fatal("preview controls remain after cancellation")
+	}
+	tt.Press(140, 100)
+	tt.Move(250, 180)
+	tt.Release(250, 180)
+	if !s.blurPending {
+		t.Fatal("must be able to start another blur")
+	}
 }

@@ -30,8 +30,8 @@ const (
 	// The shadow follows an active macOS window: wide and soft, cast
 	// downwards, with a dark hairline that keeps the edge crisp on light
 	// pages.
-	cardShadowSigma   = 26
-	cardShadowOffset  = 20
+	cardShadowSigma   = 15
+	cardShadowOffset  = 10
 	cardShadowSpread  = 2
 	cardShadowAlpha   = 0.5
 	cardHairlineAlpha = 0.16
@@ -103,6 +103,10 @@ func newCardLayout(w, h int) cardLayout {
 }
 
 func decorateShot(src image.Image) *image.RGBA {
+	return decorateShotTheme(src, false)
+}
+
+func decorateShotTheme(src image.Image, dark bool) *image.RGBA {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
@@ -140,6 +144,21 @@ func decorateShot(src image.Image) *image.RGBA {
 			// outline, the hairline, both black.
 			hair := (clamp01(1.5-d) - cov) * cardHairlineAlpha
 			behind := 1 - (1-float64(shadow[y*canvasW+x])*cardShadowAlpha)*(1-hair)
+			if dark {
+				// A soft light halo separates the card from a black backdrop.
+				glow := behind
+				back := glow * 255
+				if cov <= 0 {
+					v := uint8(back + 0.5)
+					dst.SetRGBA(x, y, color.RGBA{v, v, v, 255})
+					continue
+				}
+				r, g, bb, _ := src.At(b.Min.X+x-l.left, b.Min.Y+y-l.top).RGBA()
+				c := srcColor(r, g, bb)
+				mix := func(v uint8) uint8 { return uint8(float64(v)*cov + back*(1-cov) + 0.5) }
+				dst.SetRGBA(x, y, color.RGBA{mix(c.R), mix(c.G), mix(c.B), 255})
+				continue
+			}
 			alpha := cov + behind*(1-cov)
 			if cov <= 0 {
 				if behind > 0 {
@@ -197,10 +216,10 @@ func boxBlur(src, dst []float32, n, lines, step, line, radius int) {
 }
 
 // prepareCopy applies the copy resolution and, when enabled, the card look.
-func prepareCopy(img image.Image, quality shotQuality, card bool) image.Image {
+func prepareCopy(img image.Image, quality shotQuality, card bool, dark bool) image.Image {
 	out := quality.resizeCopy(img)
 	if card {
-		return decorateShot(out)
+		return decorateShotTheme(out, dark)
 	}
 	return out
 }

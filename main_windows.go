@@ -21,14 +21,17 @@ import (
 )
 
 type app struct {
-	tray        *mygo.Tray
-	startupItem *mygo.MenuItem
-	syncItem    *mygo.MenuItem
-	selection   *selection
-	job         *recordJob
-	quitting    bool
-	translation *translationOverlay
-	keyDialog   *keyDialog
+	nativeLanguage string
+	tray           *mygo.Tray
+	startupItem    *mygo.MenuItem
+	syncItem       *mygo.MenuItem
+	selection      *selection
+	job            *recordJob
+	quitting       bool
+	translation    *translationOverlay
+	keyDialog      *keyDialog
+	picker         *colorPicker
+	launcher       *launcher
 	// shotSaveFile writes every confirmed shot to disk. Copying the path itself
 	// is a per-shot checkbox in the selection toolbar.
 	shotSaveFile bool
@@ -64,7 +67,7 @@ func main() {
 		startupLog("--quit with no running instance")
 		return
 	}
-	a := &app{}
+	a := &app{nativeLanguage: i18n.SystemLanguageTag()}
 	mygo.App.OnSecondInstance(func(args []string, _ string) {
 		if hasArg(args, "--quit") {
 			mygo.App.Quit() // Finishes an active recording before quitting.
@@ -113,13 +116,19 @@ func main() {
 			key    string
 			action func()
 		}{
+			{"Alt+Space", a.beginLauncher},
 			{"Ctrl+I", func() { a.begin(false) }},
 			{"Ctrl+R", func() { a.begin(true) }},
 			{"Ctrl+T", a.beginTranslate},
+			{"Ctrl+Q", a.beginColorPicker},
+			{"Ctrl+B", a.beginOCR},
 			{"Ctrl+Shift+T", a.stop},
 		} {
 			if err = mygo.GlobalShortcut.Register(shortcut.key, shortcut.action); err != nil {
+				startupLog("shortcut %s: %v", shortcut.key, err)
 				a.notify(i18n.T("快捷键注册失败"), i18n.Tf("%s: %v，可从托盘菜单操作", shortcut.key, err))
+			} else if shortcut.key == "Alt+Space" {
+				startupLog("shortcut %s registered", shortcut.key)
 			}
 		}
 		// A bounded real-window smoke check for local development.
@@ -148,8 +157,12 @@ func (a *app) begin(record bool) {
 	a.beginSelection(record, false)
 }
 
-func (a *app) beginSelection(record, translate bool) {
-	if a.selection != nil || a.keyDialog != nil {
+func (a *app) beginSelection(record, translate bool) { a.beginSelectionMode(record, translate, false) }
+
+func (a *app) beginOCR() { a.beginSelectionMode(false, false, true) }
+
+func (a *app) beginSelectionMode(record, translate, ocr bool) {
+	if a.selection != nil || a.keyDialog != nil || a.picker != nil {
 		return
 	}
 	// Screenshots and translation work during a recording; only a second
@@ -165,7 +178,7 @@ func (a *app) beginSelection(record, translate bool) {
 		a.notify(i18n.T("截图失败"), err.Error())
 		return
 	}
-	s := &selection{app: a, record: record, translate: translate, desktop: bounds, snapshot: snapshot, bitmap: ui.NewBitmap(snapshot), options: recording.DefaultOptions(), fpsIndex: 1, quality: qualityMedium, card: true}
+	s := &selection{app: a, record: record, translate: translate, ocr: ocr, desktop: bounds, snapshot: snapshot, bitmap: ui.NewBitmap(snapshot), options: recording.DefaultOptions(), fpsIndex: 1, quality: qualityMedium}
 	a.selection = s
 	s.window = mygo.NewWindow(mygo.WindowOptions{
 		Title: i18n.T("ClipRecorder · 选择区域"), Content: ui.View(s.view), Hidden: true,
@@ -347,9 +360,12 @@ func (a *app) trayMenu() *mygo.Menu {
 	a.startupItem = a.autostartMenuItem()
 	syncItem := syncMenuItem(a)
 	return mygo.NewMenu([]*mygo.MenuItem{
+		{Label: i18n.T("启动应用  ·  Alt+Space"), Click: func(*mygo.MenuItem, *mygo.Window) { a.beginLauncher() }},
 		{Label: i18n.T("截图  ·  Ctrl+I"), Click: func(*mygo.MenuItem, *mygo.Window) { a.begin(false) }},
 		{Label: i18n.T("开始录制  ·  Ctrl+R"), Click: func(*mygo.MenuItem, *mygo.Window) { a.begin(true) }},
 		{Label: i18n.T("框选翻译  ·  Ctrl+T"), Click: func(*mygo.MenuItem, *mygo.Window) { a.beginTranslate() }},
+		{Label: i18n.T("屏幕取色  ·  Ctrl+Q"), Click: func(*mygo.MenuItem, *mygo.Window) { a.beginColorPicker() }},
+		{Label: i18n.T("文字识别  ·  Ctrl+B"), Click: func(*mygo.MenuItem, *mygo.Window) { a.beginOCR() }},
 		{Label: i18n.T("停止录制  ·  Ctrl+Shift+T"), Click: func(*mygo.MenuItem, *mygo.Window) { a.stop() }},
 		mygo.Separator(),
 		a.startupItem,
