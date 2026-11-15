@@ -30,8 +30,9 @@ func TestQualityDefaultsToMediumAndIsSelectable(t *testing.T) {
 		t.Fatalf("medium label: %s", qualityMedium.label())
 	}
 	s := testSelection()
+	s.desktop = image.Rect(0, 0, 1200, 300)
 	s.quality = qualityMedium
-	tt := ui.NewTester(s.view, 400, 300)
+	tt := ui.NewTester(s.view, 1200, 300)
 	for _, label := range []string{"低", "中", "高"} {
 		if !tt.HasText(label) {
 			t.Fatalf("quality option %q missing", label)

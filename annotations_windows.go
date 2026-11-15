@@ -55,19 +55,92 @@ const (
 	annotationNumber
 	annotationMark
 	annotationText
+	annotationArrow
 )
 
 // annotation is one edit, stored in logical coordinates relative to the
 // desktop, like selection.rect.
 type annotation struct {
-	kind     annotationKind
-	points   [][2]float32
-	rect     ui.Rect
-	number   int
-	blur     *ui.Bitmap
-	text     string
-	outside  bool
-	blurArea ui.Rect
+	kind               annotationKind
+	points             [][2]float32
+	rect               ui.Rect
+	number             int
+	blur               *ui.Bitmap
+	text               string
+	outside            bool
+	blurArea           ui.Rect
+	primary, secondary ui.Color
+	hasColors          bool
+}
+
+func (s *selection) initAnnotationColors() {
+	if !s.colorsInitialized {
+		s.primaryColor, s.secondaryColor = ui.RGB(227, 66, 52), ui.RGB(0, 0, 0)
+		s.colorsInitialized = true
+	}
+}
+
+func (s *selection) coloredAnnotation(a annotation) annotation {
+	s.initAnnotationColors()
+	a.primary, a.secondary, a.hasColors = s.primaryColor, s.secondaryColor, true
+	return a
+}
+
+func annotationColors(a annotation) (ui.Color, ui.Color) {
+	if a.hasColors {
+		return a.primary, a.secondary
+	}
+	return penColor, ui.RGB(0, 0, 0)
+}
+
+type annotationState struct {
+	annotations []annotation
+	numberCount int
+}
+
+func (s *selection) annotationState() annotationState {
+	items := append([]annotation(nil), s.annotations...)
+	for i := range items {
+		items[i].points = append([][2]float32(nil), items[i].points...)
+	}
+	return annotationState{items, s.numberCount}
+}
+
+func (s *selection) saveAnnotationUndo() {
+	s.undoHistory = append(s.undoHistory, s.annotationState())
+	if len(s.undoHistory) > 50 {
+		s.undoHistory = s.undoHistory[1:]
+	}
+	s.redoHistory = nil
+}
+
+func (s *selection) undoAnnotation() {
+	if s.arrowPending {
+		s.arrowPending = false
+		return
+	}
+	if s.blurPending {
+		s.blurPending = false
+		s.blurPreview = annotation{}
+		return
+	}
+	if len(s.undoHistory) == 0 {
+		return
+	}
+	s.redoHistory = append(s.redoHistory, s.annotationState())
+	state := s.undoHistory[len(s.undoHistory)-1]
+	s.undoHistory = s.undoHistory[:len(s.undoHistory)-1]
+	s.annotations, s.numberCount = state.annotations, state.numberCount
+}
+
+func (s *selection) redoAnnotation() {
+	if s.arrowPending || s.blurPending || len(s.redoHistory) == 0 {
+		return
+	}
+	s.undoHistory = append(s.undoHistory, s.annotationState())
+	state := s.redoHistory[len(s.redoHistory)-1]
+	s.redoHistory = s.redoHistory[:len(s.redoHistory)-1]
+	s.annotations, s.numberCount = state.annotations, state.numberCount
 }
 
 type annotationTool int
@@ -79,6 +152,7 @@ const (
 	toolNumber
 	toolMark
 	toolText
+	toolArrow
 )
 
 func (s *selection) setTool(tool annotationTool) {
@@ -93,6 +167,7 @@ func (s *selection) setTool(tool annotationTool) {
 	s.blurDraft = ui.Rect{}
 	s.blurPending = false
 	s.blurPreview = annotation{}
+	s.arrowPending = false
 	if s.window != nil {
 		s.window.Invalidate()
 	}
@@ -100,6 +175,7 @@ func (s *selection) setTool(tool annotationTool) {
 
 func (s *selection) resetAnnotations() {
 	s.annotations = nil
+	s.undoHistory, s.redoHistory = nil, nil
 	s.textEditing = false
 	s.textDragging = false
 	s.textDraft = ""
@@ -108,6 +184,7 @@ func (s *selection) resetAnnotations() {
 	s.blurPending = false
 	s.blurPreview = annotation{}
 	s.drawing = false
+	s.arrowPending = false
 }
 
 func (s *selection) hasAnnotations() bool { return len(s.annotations) > 0 }
@@ -119,8 +196,34 @@ func (s *selection) insideSelection(x, y float32) bool {
 // handleAnnotationInput turns pointer activity into pen strokes, blur boxes and
 // numbered markers while a tool is active.
 func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
+	s.initAnnotationColors()
+	if s.tool == toolArrow {
+		if s.arrowPending {
+			s.arrowEnd = [2]float32{min(max(x, s.rect.X), s.rect.X+s.rect.W), min(max(y, s.rect.Y), s.rect.Y+s.rect.H)}
+		}
+		if fresh && s.insideSelection(x, y) {
+			if !s.arrowPending {
+				s.arrowStart, s.arrowEnd = [2]float32{x, y}, [2]float32{x, y}
+				s.arrowPending = true
+				s.arrowInitialPressed = true
+			} else {
+				s.commitArrow()
+			}
+		}
+		if s.arrowPending && s.arrowInitialPressed && !pressed {
+			s.arrowInitialPressed = false
+			s.commitArrow()
+		}
+		return
+	}
 	if s.tool == toolText && s.textDragging {
 		if !pressed {
+			if s.annotations[s.textDragIndex].rect != s.textDragStart {
+				end := s.annotations[s.textDragIndex].rect
+				s.annotations[s.textDragIndex].rect = s.textDragStart
+				s.saveAnnotationUndo()
+				s.annotations[s.textDragIndex].rect = end
+			}
 			s.textDragging = false
 			return
 		}
@@ -141,6 +244,7 @@ func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
 				w, h := annotationTextSize(a.text)
 				if x >= a.rect.X-2 && x <= a.rect.X+w+2 && y >= a.rect.Y-2 && y <= a.rect.Y+h+2 {
 					s.textDragging, s.textDragIndex = true, i
+					s.textDragStart = a.rect
 					s.textDragDX, s.textDragDY = x-a.rect.X, y-a.rect.Y
 					return
 				}
@@ -154,13 +258,15 @@ func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
 		s.drawing = true
 		switch s.tool {
 		case toolPen:
-			s.annotations = append(s.annotations, annotation{kind: annotationPen, points: [][2]float32{{x, y}}})
+			s.saveAnnotationUndo()
+			s.annotations = append(s.annotations, s.coloredAnnotation(annotation{kind: annotationPen, points: [][2]float32{{x, y}}}))
 		case toolBlur, toolMark:
 			s.anchorX, s.anchorY = x, y
 			s.blurDraft = ui.Rect{X: x, Y: y}
 		case toolNumber:
+			s.saveAnnotationUndo()
 			s.numberCount++
-			s.annotations = append(s.annotations, annotation{kind: annotationNumber, number: s.numberCount, rect: s.markerRect(x, y)})
+			s.annotations = append(s.annotations, s.coloredAnnotation(annotation{kind: annotationNumber, number: s.numberCount, rect: s.markerRect(x, y)}))
 		}
 	}
 	if !s.drawing {
@@ -190,10 +296,22 @@ func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
 	case toolMark:
 		// Any number of region markers, each kept where it was drawn.
 		if s.blurDraft.W >= 8 && s.blurDraft.H >= 8 {
-			s.annotations = append(s.annotations, annotation{kind: annotationMark, rect: s.blurDraft})
+			s.saveAnnotationUndo()
+			s.annotations = append(s.annotations, s.coloredAnnotation(annotation{kind: annotationMark, rect: s.blurDraft}))
 		}
 	}
 	s.blurDraft = ui.Rect{}
+}
+
+func (s *selection) commitArrow() {
+	dx, dy := s.arrowEnd[0]-s.arrowStart[0], s.arrowEnd[1]-s.arrowStart[1]
+	if dx*dx+dy*dy < 16 {
+		return
+	}
+	s.saveAnnotationUndo()
+	s.annotations = append(s.annotations, s.coloredAnnotation(annotation{kind: annotationArrow, points: [][2]float32{s.arrowStart, s.arrowEnd}}))
+	s.arrowPending = false
+	s.arrowInitialPressed = false
 }
 
 // commitText retains the draft as an annotation before changing tools or copying.
@@ -202,7 +320,8 @@ func (s *selection) commitText() {
 		return
 	}
 	if strings.TrimSpace(s.textDraft) != "" {
-		s.annotations = append(s.annotations, annotation{kind: annotationText, text: s.textDraft, rect: ui.Rect{X: s.textX, Y: s.textY}})
+		s.saveAnnotationUndo()
+		s.annotations = append(s.annotations, s.coloredAnnotation(annotation{kind: annotationText, text: s.textDraft, rect: ui.Rect{X: s.textX, Y: s.textY}}))
 	}
 	s.textDraft = ""
 	s.textEditing = false
@@ -333,36 +452,44 @@ func clampInt(v, low, high int) int {
 func (s *selection) paintAnnotations(p *ui.Painter) {
 	// The live draft is all there is during the first drag, before anything is
 	// committed, so it has to keep the painter going too.
-	if len(s.annotations) == 0 && !s.blurPending && !(s.drawing && (s.tool == toolBlur || s.tool == toolMark)) {
+	if len(s.annotations) == 0 && !s.blurPending && !s.arrowPending && !(s.drawing && (s.tool == toolBlur || s.tool == toolMark)) {
 		return
 	}
 	p.Clip(s.rect, 0, func() {
 		for _, a := range s.annotations {
+			primary, secondary := annotationColors(a)
 			switch a.kind {
 			case annotationPen:
 				if len(a.points) == 1 {
 					pt := a.points[0]
-					p.Fill(ui.Rect{X: pt[0] - penWidth/2, Y: pt[1] - penWidth/2, W: penWidth, H: penWidth}, penColor, penWidth/2)
+					p.Fill(ui.Rect{X: pt[0] - penWidth/2, Y: pt[1] - penWidth/2, W: penWidth, H: penWidth}, primary, penWidth/2)
 					continue
 				}
 				// Pointer events arrive a few milliseconds apart, so the raw
 				// points are corners. A Catmull-Rom curve through them keeps the
 				// stroke smooth without slowing the drawing down.
-				p.StrokePath(smoothStroke(a.points), penWidth, penColor)
+				p.StrokePath(smoothStroke(a.points), penWidth, primary)
 			case annotationBlur:
 				paintBlur(p, a)
 
 			case annotationMark:
-				drawDashedRoundedRect(p, a.rect, markCornerRadius, markWidth, markDash, markGap, penColor)
+				drawDashedRoundedRect(p, a.rect, markCornerRadius, markWidth, markDash, markGap, primary)
 			case annotationText:
-				drawOutlinedAnnotationText(p, a.text, a.rect.X, a.rect.Y, true)
+				drawOutlinedAnnotationText(p, a.text, a.rect.X, a.rect.Y, true, primary, secondary)
+			case annotationArrow:
+				if len(a.points) == 2 {
+					drawAnnotationArrow(p, a.points[0], a.points[1], primary)
+				}
 			case annotationNumber:
 				// Red badge with a bold white number: highest contrast the
 				// selection can carry, readable at a glance.
 				p.Shadow(a.rect, markerRadius, 0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.28))
-				p.Fill(a.rect, markerColor, markerRadius)
+				p.Fill(a.rect, primary, markerRadius)
 				drawMarkerDigits(p, a)
 			}
+		}
+		if s.arrowPending {
+			drawAnnotationArrow(p, s.arrowStart, s.arrowEnd, s.primaryColor)
 		}
 		if s.blurPending {
 			paintBlur(p, s.blurPreview)
@@ -375,10 +502,28 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 				// without claiming it is already blurred.
 				drawDashedRoundedRect(p, s.blurDraft, markCornerRadius, markWidth, markDash, markGap, blurDraftColor)
 			case toolMark:
-				drawDashedRoundedRect(p, s.blurDraft, markCornerRadius, markWidth, markDash, markGap, penColor)
+				drawDashedRoundedRect(p, s.blurDraft, markCornerRadius, markWidth, markDash, markGap, s.primaryColor)
 			}
 		}
 	})
+}
+
+func drawAnnotationArrow(p *ui.Painter, start, end [2]float32, color ui.Color) {
+	dx, dy := end[0]-start[0], end[1]-start[1]
+	length := float32(math.Hypot(float64(dx), float64(dy)))
+	if length < 1 {
+		return
+	}
+	ux, uy := dx/length, dy/length
+	head := min(float32(22), length*0.7)
+	width := head * 0.48
+	baseX, baseY := end[0]-ux*head, end[1]-uy*head
+	var shaft ui.Path
+	shaft.MoveTo(start[0], start[1]).LineTo(baseX, baseY)
+	p.StrokePath(&shaft, 4, color)
+	var triangle ui.Path
+	triangle.MoveTo(end[0], end[1]).LineTo(baseX-uy*width, baseY+ux*width).LineTo(baseX+uy*width, baseY-ux*width).Close()
+	p.FillPath(&triangle, color)
 }
 
 // paintBlur uses the selection-wide blurred image for outside mode, clipped
@@ -420,6 +565,7 @@ func (s *selection) confirmBlurPreview() {
 	if !s.blurPending {
 		return
 	}
+	s.saveAnnotationUndo()
 	s.annotations = append(s.annotations, s.blurPreview)
 	s.blurPending = false
 	s.blurPreview = annotation{}
@@ -431,14 +577,14 @@ func annotationTextSize(text string) (float32, float32) {
 	return ui.ShapeText(text, annotationTextFont, 0).Size()
 }
 
-func drawOutlinedAnnotationText(p *ui.Painter, text string, x, y float32, fill bool) {
+func drawOutlinedAnnotationText(p *ui.Painter, text string, x, y float32, fill bool, primary, secondary ui.Color) {
 	layout := ui.ShapeText(text, annotationTextFont, 0)
 	for i := 0; i < 16; i++ {
 		angle := float64(i) * 2 * math.Pi / 16
-		p.TextLayout(layout, x+2*float32(math.Cos(angle)), y+2*float32(math.Sin(angle)), ui.RGB(0, 0, 0))
+		p.TextLayout(layout, x+2*float32(math.Cos(angle)), y+2*float32(math.Sin(angle)), secondary)
 	}
 	if fill {
-		p.TextLayout(layout, x, y, penColor)
+		p.TextLayout(layout, x, y, primary)
 	}
 }
 
@@ -487,8 +633,9 @@ func drawToolIcon(p *ui.Painter, r ui.Rect, tool annotationTool, color ui.Color)
 		tip.MoveTo(cx-7.5, cy+7.5).LineTo(cx-5.5, cy+7).LineTo(cx-7, cy+5.5).Close()
 		p.FillPath(&tip, color)
 	case toolBlur:
-		cell := float32(6)
-		gap := float32(1.6)
+		p.StrokeDashed(ui.Rect{X: cx - 9, Y: cy - 9, W: 18, H: 18}, color, 2, 1.4)
+		cell := float32(4)
+		gap := float32(1.2)
 		for i := 0; i < 2; i++ {
 			for j := 0; j < 2; j++ {
 				r := ui.Rect{X: cx - cell - gap/2 + float32(i)*(cell+gap), Y: cy - cell - gap/2 + float32(j)*(cell+gap), W: cell, H: cell}
@@ -501,6 +648,13 @@ func drawToolIcon(p *ui.Painter, r ui.Rect, tool annotationTool, color ui.Color)
 				p.Fill(r, ui.RGBA(242, 245, 248, alpha), 1.5)
 			}
 		}
+	case toolArrow:
+		var shaft ui.Path
+		shaft.MoveTo(cx-7, cy+7).LineTo(cx+3, cy-3)
+		p.StrokePath(&shaft, 1.8, color)
+		var arrow ui.Path
+		arrow.MoveTo(cx+7, cy-7).LineTo(cx+5, cy+1).LineTo(cx-1, cy-5).Close()
+		p.FillPath(&arrow, color)
 	case toolMark:
 		p.StrokeDashed(ui.Rect{X: cx - 8, Y: cy - 6.5, W: 16, H: 13}, color, 4, 1.6)
 	case toolNumber:
@@ -531,6 +685,8 @@ func toolLabel(tool annotationTool) string {
 		return i18n.T("序号标记")
 	case toolMark:
 		return i18n.T("标记区域")
+	case toolArrow:
+		return i18n.T("箭头")
 	}
 	return ""
 }

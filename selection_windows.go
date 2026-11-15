@@ -46,6 +46,12 @@ type selection struct {
 	probeTimer             *time.Timer
 	tool                   annotationTool
 	annotations            []annotation
+	primaryColor           ui.Color
+	secondaryColor         ui.Color
+	colorsInitialized      bool
+	undoHistory            []annotationState
+	redoHistory            []annotationState
+	textDragStart          ui.Rect
 	numberCount            int
 	drawing                bool
 	textEditing            bool
@@ -58,6 +64,9 @@ type selection struct {
 	blurDraft              ui.Rect
 	blurPending            bool
 	blurPreview            annotation
+	arrowPending           bool
+	arrowInitialPressed    bool
+	arrowStart, arrowEnd   [2]float32
 	capturing              bool
 	quality                shotQuality
 	card                   bool
@@ -173,6 +182,7 @@ func (s *selection) encodingStatus() string {
 
 func (s *selection) view(c *ui.Context) {
 	toolTheme(c)
+	s.initAnnotationColors()
 	wasEditing := s.textEditing
 	if s.capturing {
 		// Copying: draw only the frozen screen and the edits, so the capture
@@ -186,13 +196,25 @@ func (s *selection) view(c *ui.Context) {
 		return
 	}
 	if c.Shortcut(0, ui.KeyEscape) {
-		if s.blurPending {
+		if s.arrowPending {
+			s.arrowPending = false
+			c.Invalidate()
+		} else if s.blurPending {
 			s.blurPending = false
 			s.blurPreview = annotation{}
 			c.Invalidate()
 		} else {
 			s.window.Close()
 			return
+		}
+	}
+	if s.selected && !s.record && !s.translate && !s.ocr && !s.textEditing && !s.drawing && !s.textDragging {
+		if c.Shortcut(ui.Ctrl, ui.KeyZ) {
+			s.undoAnnotation()
+			c.Invalidate()
+		} else if c.Shortcut(ui.Ctrl, ui.KeyY) {
+			s.redoAnnotation()
+			c.Invalidate()
 		}
 	}
 	root := ui.Box(c).Fill().Cursor(ui.CursorCrosshair)
@@ -221,7 +243,7 @@ func (s *selection) view(c *ui.Context) {
 			s.rect.X = min(max(0, x-s.moveDX), max(0, width-s.rect.W))
 			s.rect.Y = min(max(0, y-s.moveDY), max(0, height-s.rect.H))
 		}
-	} else if s.selected && s.tool != toolNone && !s.blurPending && (s.textDragging || s.insideSelection(x, y)) {
+	} else if s.selected && s.tool != toolNone && !s.blurPending && (s.textDragging || s.arrowPending || s.insideSelection(x, y)) {
 		s.handleAnnotationInput(x, y, pressed, fresh)
 	} else if s.blurPending {
 		// A blur preview must be confirmed before starting another annotation.
@@ -334,7 +356,7 @@ func (s *selection) view(c *ui.Context) {
 			s.recordControls(c, bx, by, panelWidth)
 			return
 		}
-		panelWidth := min(float32(760), width-16)
+		panelWidth := min(float32(950), width-16)
 		bx := max(float32(8), min(width-panelWidth-8, s.rect.X+s.rect.W-panelWidth))
 		by := s.rect.Y + s.rect.H + 10
 		if by+54 > height {
@@ -345,7 +367,7 @@ func (s *selection) view(c *ui.Context) {
 		hint := s.hintChipAt(bx, by)
 
 		glassPanel(ui.Row(c).Absolute().Left(bx).Top(by).Size(panelWidth, 54).Padding(9).Gap(6)).Children(func() {
-			for _, tool := range []annotationTool{toolPen, toolBlur, toolNumber, toolMark, toolText} {
+			for _, tool := range []annotationTool{toolPen, toolArrow, toolBlur, toolNumber, toolMark, toolText} {
 				badge := ""
 				if tool == toolNumber && s.numberCount > 0 {
 					badge = strconv.Itoa(s.numberCount)
@@ -354,6 +376,13 @@ func (s *selection) view(c *ui.Context) {
 					s.setTool(tool)
 				}
 			}
+			ui.Box(c).Size(1, 20).Shrink(0).Background(ui.RGBA(255, 255, 255, 0.14))
+			ui.Row(c.Key("annotation-colors")).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Text(c, i18n.T("主色")).FontSize(12).TextColor(ink)
+				ui.ColorWell(c.Key("primary-color"), &s.primaryColor).Label(i18n.T("主色"))
+				ui.Text(c, i18n.T("副色")).FontSize(12).TextColor(ink)
+				ui.ColorWell(c.Key("secondary-color"), &s.secondaryColor).Label(i18n.T("副色"))
+			})
 			ui.Box(c).Size(1, 20).Shrink(0).Background(ui.RGBA(255, 255, 255, 0.14))
 			qualityControl(c, &s.quality)
 			shotCheckbox(c, &s.card, i18n.T("圆角 + 悬浮"))
@@ -383,9 +412,9 @@ func (s *selection) view(c *ui.Context) {
 		if s.textEditing {
 			inputWidth := max(float32(20), s.rect.X+s.rect.W-s.textX)
 			_, textHeight := annotationTextSize("文字")
-			input := ui.TextInputBase(c.Key(fmt.Sprintf("annotation-text-%d", s.textID)), &s.textDraft).Absolute().Left(s.textX).Top(s.textY).Width(inputWidth).Height(textHeight).Font(uiFont).FontSize(22).FontWeight(700).TextColor(penColor).AutoFocus()
+			input := ui.TextInputBase(c.Key(fmt.Sprintf("annotation-text-%d", s.textID)), &s.textDraft).Absolute().Left(s.textX).Top(s.textY).Width(inputWidth).Height(textHeight).Font(uiFont).FontSize(22).FontWeight(700).TextColor(s.primaryColor).AutoFocus()
 			input.Draw(func(p *ui.Painter, r ui.Rect) {
-				p.Clip(s.rect, 0, func() { drawOutlinedAnnotationText(p, s.textDraft, r.X, r.Y, false) })
+				p.Clip(s.rect, 0, func() { drawOutlinedAnnotationText(p, s.textDraft, r.X, r.Y, false, s.primaryColor, s.secondaryColor) })
 			})
 			if input.Submitted() {
 				s.commitText()

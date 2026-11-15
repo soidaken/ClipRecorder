@@ -26,6 +26,143 @@ func testSelection() *selection {
 	}
 }
 
+func TestAnnotationUndoRedoAndNewEdit(t *testing.T) {
+	s := testSelection()
+	s.tool = toolNumber
+	s.handleAnnotationInput(100, 100, true, true)
+	s.handleAnnotationInput(100, 100, false, false)
+	s.tool = toolPen
+	s.handleAnnotationInput(110, 110, true, true)
+	s.handleAnnotationInput(120, 120, true, false)
+	s.handleAnnotationInput(120, 120, false, false)
+	s.undoAnnotation()
+	if len(s.annotations) != 1 || s.numberCount != 1 {
+		t.Fatal("undo should remove the entire stroke")
+	}
+	s.undoAnnotation()
+	if len(s.annotations) != 0 || s.numberCount != 0 {
+		t.Fatal("undo should restore marker numbering")
+	}
+	s.redoAnnotation()
+	s.redoAnnotation()
+	if len(s.annotations) != 2 || len(s.annotations[1].points) != 2 {
+		t.Fatal("redo should restore the full stroke")
+	}
+	s.undoAnnotation()
+	s.tool = toolNumber
+	s.handleAnnotationInput(140, 120, true, true)
+	s.handleAnnotationInput(140, 120, false, false)
+	s.redoAnnotation()
+	if len(s.annotations) != 2 || s.annotations[1].number != 2 {
+		t.Fatal("a new edit should discard redo history and continue numbering")
+	}
+}
+
+func TestAnnotationUndoTextMoveAndBlurPreview(t *testing.T) {
+	s := testSelection()
+	s.textEditing, s.textDraft, s.textX, s.textY = true, "文字", 100, 100
+	s.commitText()
+	original := s.annotations[0].rect
+	s.tool = toolText
+	s.handleAnnotationInput(102, 102, true, true)
+	s.handleAnnotationInput(150, 140, true, false)
+	s.handleAnnotationInput(150, 140, false, false)
+	moved := s.annotations[0].rect
+	if moved == original {
+		t.Fatal("text did not move")
+	}
+	s.undoAnnotation()
+	if s.annotations[0].rect != original {
+		t.Fatal("undo did not restore the text position")
+	}
+	s.redoAnnotation()
+	if s.annotations[0].rect != moved {
+		t.Fatal("redo did not restore the moved position")
+	}
+	s.blurPending = true
+	s.undoAnnotation()
+	if s.blurPending || len(s.annotations) != 1 || s.annotations[0].rect != moved {
+		t.Fatal("undo must first cancel the pending blur")
+	}
+}
+
+func TestArrowTwoClicksPreviewUndoRedo(t *testing.T) {
+	s := testSelection()
+	s.tool = toolArrow
+	s.handleAnnotationInput(100, 100, true, true)
+	s.handleAnnotationInput(100, 100, false, false)
+	s.handleAnnotationInput(150, 120, false, false)
+	if !s.arrowPending || len(s.annotations) != 0 || s.arrowEnd != [2]float32{150, 120} {
+		t.Fatal("first click must begin a live preview without committing")
+	}
+	s.handleAnnotationInput(180, 140, true, true)
+	if s.arrowPending || len(s.annotations) != 1 || s.annotations[0].kind != annotationArrow || s.annotations[0].points[1] != [2]float32{180, 140} {
+		t.Fatal("second click must commit the arrow")
+	}
+	s.undoAnnotation()
+	if len(s.annotations) != 0 {
+		t.Fatal("undo must remove the arrow")
+	}
+	s.redoAnnotation()
+	if len(s.annotations) != 1 {
+		t.Fatal("redo must restore the arrow")
+	}
+	s.handleAnnotationInput(120, 100, true, true)
+	s.undoAnnotation()
+	if s.arrowPending || len(s.annotations) != 1 {
+		t.Fatal("undo must first cancel the unfinished arrow")
+	}
+}
+
+func TestAnnotationColorsStayWithEachEdit(t *testing.T) {
+	s := testSelection()
+	s.initAnnotationColors()
+	if s.primaryColor != ui.RGB(227, 66, 52) || s.secondaryColor != ui.RGB(0, 0, 0) {
+		t.Fatal("incorrect default colors")
+	}
+	s.primaryColor, s.secondaryColor = ui.RGB(30, 180, 90), ui.RGB(20, 50, 220)
+	s.textEditing, s.textDraft = true, "文字"
+	s.commitText()
+	s.primaryColor, s.secondaryColor = ui.RGB(200, 90, 30), ui.RGB(0, 0, 0)
+	s.tool = toolNumber
+	s.handleAnnotationInput(100, 100, true, true)
+	if s.annotations[0].primary != ui.RGB(30, 180, 90) || s.annotations[0].secondary != ui.RGB(20, 50, 220) || s.annotations[1].primary != s.primaryColor {
+		t.Fatal("edits must retain the colors selected when created")
+	}
+	s.undoAnnotation()
+	s.redoAnnotation()
+	if s.annotations[1].primary != ui.RGB(200, 90, 30) {
+		t.Fatal("redo must preserve the edit color")
+	}
+}
+
+func TestArrowShaftRendersDiagonallyDuringPreviewAndAfterCommit(t *testing.T) {
+	for _, preview := range []bool{true, false} {
+		s := testSelection()
+		s.tool = toolArrow
+		s.handleAnnotationInput(100, 100, true, true)
+		s.handleAnnotationInput(200, 200, true, false) // held movement
+		if !preview {
+			s.handleAnnotationInput(200, 200, false, false)
+			if s.arrowPending || len(s.annotations) != 1 {
+				t.Fatal("releasing a dragged arrow must commit it")
+			}
+		}
+		tt := ui.NewTester(func(c *ui.Context) {
+			ui.Box(c).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
+				p.Fill(r, ui.RGB(40, 40, 50), 0)
+				s.paintAnnotations(p)
+			})
+		}, 400, 300)
+		img := tt.Image()
+		on := img.RGBAAt(140, 140)
+		off := img.RGBAAt(140, 105)
+		if on.R < 180 || on.G > 110 || off.R > 150 {
+			t.Fatalf("preview=%v: expected diagonal shaft, on=%v off=%v", preview, on, off)
+		}
+	}
+}
+
 func TestNumberMarkersIncrement(t *testing.T) {
 	s := testSelection()
 	s.tool = toolNumber
