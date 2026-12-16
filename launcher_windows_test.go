@@ -40,15 +40,16 @@ func TestLauncherHistoryMovesToFrontAndLimitsToTen(t *testing.T) {
 }
 
 func TestLauncherViewSearchAndHistoryGrid(t *testing.T) {
-	l := &launcher{entries: []launcherEntry{{Name: "网易云音乐", Path: `C:\Apps\music.exe`}}, icons: map[string]*ui.Bitmap{}, iconPending: map[string]bool{}}
+	l := &launcher{}
+	a := &app{launcher: l, launcherCache: launcherCache{entries: []launcherEntry{{Name: "网易云音乐", Path: `C:\Apps\music.exe`}}, iconPending: map[string]bool{}}}
 	for i := 0; i < 10; i++ {
 		name := fmt.Sprintf("记录%d", i)
 		l.history = append(l.history, launcherEntry{Name: name, Path: fmt.Sprintf(`C:\Apps\%d.exe`, i)})
 	}
-	for _, e := range append(l.entries, l.history...) {
-		l.iconPending[e.Path] = true
+	for _, e := range append(a.launcherCache.entries, l.history...) {
+		a.launcherCache.iconPending[e.Path] = true
 	}
-	a := &app{launcher: l}
+
 	tt := ui.NewTester(func(c *ui.Context) { a.launcherView(c, l) }, 600, 590)
 	first, ok := tt.Find("记录0")
 	if !ok {
@@ -100,9 +101,10 @@ func TestLauncherPinyinWholeSyllablesRankFirst(t *testing.T) {
 }
 func TestLauncherMultilineNameAndFirstResultHighlight(t *testing.T) {
 	name := "这是一个非常非常非常长的应用程序名称"
-	l := &launcher{query: "这是", entries: []launcherEntry{{Name: name, Path: `C:\x.exe`}}, icons: map[string]*ui.Bitmap{}, iconPending: map[string]bool{`C:\x.exe`: true}}
-	l.icons[`C:\x.exe`] = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
-	a := &app{launcher: l}
+	l := &launcher{query: "这是"}
+	a := &app{launcher: l, launcherCache: launcherCache{entries: []launcherEntry{{Name: name, Path: `C:\x.exe`}}, icons: map[string]launcherIconData{}}}
+	a.launcherCache.icons[`C:\x.exe`] = launcherIconData{bitmap: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))}
+
 	tt := ui.NewTester(func(c *ui.Context) { a.launcherView(c, l) }, 600, 490)
 	r, ok := tt.Find(name)
 	if !ok {
@@ -129,18 +131,19 @@ func TestLauncherMultilineNameAndFirstResultHighlight(t *testing.T) {
 }
 
 func TestLauncherArrowNavigation(t *testing.T) {
-	l := &launcher{query: "app", icons: map[string]*ui.Bitmap{}, iconPending: map[string]bool{}}
+	l := &launcher{query: "app"}
+	a := &app{launcher: l, launcherCache: launcherCache{iconPending: map[string]bool{}}}
 	for i := 0; i < 7; i++ {
 		e := launcherEntry{Name: fmt.Sprintf("app%d", i), Path: fmt.Sprintf(`C:\a%d.exe`, i)}
-		l.entries = append(l.entries, e)
-		l.iconPending[e.Path] = true
+		a.launcherCache.entries = append(a.launcherCache.entries, e)
+		a.launcherCache.iconPending[e.Path] = true
 	}
 	for i := 0; i < 3; i++ {
 		e := launcherEntry{Name: fmt.Sprintf("history%d", i), Path: fmt.Sprintf(`C:\h%d.exe`, i)}
 		l.history = append(l.history, e)
-		l.iconPending[e.Path] = true
+		a.launcherCache.iconPending[e.Path] = true
 	}
-	a := &app{launcher: l}
+
 	tt := ui.NewTester(func(c *ui.Context) { a.launcherView(c, l) }, 600, 490)
 	check := func(section, index int) {
 		t.Helper()
@@ -159,7 +162,7 @@ func TestLauncherArrowNavigation(t *testing.T) {
 	check(1, 0)
 	tt.Key(0, ui.KeyUp)
 	check(0, 5)
-	selected, ok := l.selectedEntry(launcherResults(l.entries, l.query))
+	selected, ok := l.selectedEntry(launcherResults(a.launcherCache.entries, l.query))
 	if !ok || selected.Name != "app5" {
 		t.Fatalf("selected entry: %+v, %v", selected, ok)
 	}
@@ -168,5 +171,23 @@ func TestLauncherArrowNavigation(t *testing.T) {
 	tt.Key(0, ui.KeyRight)
 	if l.selectedSection != beforeSection || l.selectedIndex != beforeIndex {
 		t.Fatalf("arrow key interrupted IME composition: before=%d/%d after=%d/%d query=%q", beforeSection, beforeIndex, l.selectedSection, l.selectedIndex, l.query)
+	}
+}
+func TestLauncherCacheRefreshInvalidatesSearch(t *testing.T) {
+	var cache launcherCache
+	old := []launcherEntry{{Name: "App", Path: "old.exe"}}
+	cache.setEntries(old)
+	if got := cache.search(" APP "); len(got) != 1 || got[0].Path != old[0].Path {
+		t.Fatalf("initial search: %+v", got)
+	}
+	if cache.setEntries(old) || len(cache.results) != 1 {
+		t.Fatal("unchanged index should preserve cached queries")
+	}
+	cache.search("new")
+	cache.setEntries([]launcherEntry{{Name: "New App", Path: "new.exe"}})
+	for _, q := range []string{"new", "app"} {
+		if got := cache.search(q); len(got) != 1 || got[0].Name != "New App" {
+			t.Fatalf("stale cached query %q: %+v", q, got)
+		}
 	}
 }

@@ -9,10 +9,8 @@ import (
 	"image/png"
 	"log"
 	"os"
-	"path/filepath"
 	"time"
 
-	"cliprecorder/internal/autostart"
 	"cliprecorder/internal/capture"
 	"cliprecorder/internal/i18n"
 	"cliprecorder/internal/recording"
@@ -21,28 +19,62 @@ import (
 )
 
 type app struct {
-	nativeLanguage string
-	tray           *mygo.Tray
-	startupItem    *mygo.MenuItem
-	syncItem       *mygo.MenuItem
-	selection      *selection
-	job            *recordJob
-	quitting       bool
-	translation    *translationOverlay
-	keyDialog      *keyDialog
-	picker         *colorPicker
-	launcher       *launcher
-	// shotSaveFile writes every confirmed shot to disk. Copying the path itself
-	// is a per-shot checkbox in the selection toolbar.
-	shotSaveFile bool
+	nativeLanguage                string
+	tray                          *mygo.Tray
+	menuItems                     trayMenuItems
+	quickPanel                    *mygo.Window
+	settings                      *settingsWindow
+	prefs                         prefs
+	resultCard                    *resultCard
+	pins                          []*pinnedShot
+	selection                     *selection
+	job                           *recordJob
+	gifExports                    int
+	quitting                      bool
+	translation                   *translationOverlay
+	keyDialog                     *keyDialog
+	picker                        *colorPicker
+	launcher                      *launcher
+	switcher                      *windowSwitcher
+	switcherOverlay               *mygo.Window
+	switcherBounds                image.Rectangle
+	switcherWarmFrame             *windowSwitcher
+	switchWindowCache             []switchWindow
+	switchPreviewCache            map[uintptr]cachedWindowPreview
+	switchCurrent, switchPrevious uintptr
+	launcherCache                 launcherCache
 }
 type recordJob struct {
-	cancel   context.CancelFunc
-	window   *mygo.Window
-	start    time.Time
-	stopping bool
-	options  recording.Options
-	encoder  recording.EncoderInfo
+	cancel    context.CancelFunc
+	ctrl      *recording.Controller
+	window    *mygo.Window
+	start     time.Time
+	paused    bool
+	stopping  bool
+	exportGIF bool
+	options   recording.Options
+	encoder   recording.EncoderInfo
+	// thumb is the first frame, for the result card.
+	thumb image.Image
+}
+
+func (j *recordJob) elapsed(now time.Time) time.Duration {
+	if j.ctrl != nil {
+		return j.ctrl.Elapsed(now)
+	}
+	if j.start.IsZero() {
+		return 0
+	}
+	return max(time.Duration(0), now.Sub(j.start))
+}
+
+// setPrefs stores changed preferences and keeps them as the new defaults.
+func (a *app) setPrefs(p prefs) {
+	p.save(a.prefs)
+	a.prefs = p
+	if a.settings != nil {
+		a.settings.window.Invalidate()
+	}
 }
 
 func main() {
@@ -54,7 +86,9 @@ func main() {
 		}
 	}()
 	mygo.App.SetName("ClipRecorder")
-	mygo.Theme.SetSource(mygo.ThemeDark)
+	// Native windows (settings, dialogs) follow the system's light or dark
+	// mode; the capture overlays keep their own dark look over any content.
+	mygo.Theme.SetSource(mygo.ThemeSystem)
 	if !mygo.App.RequestSingleInstanceLock() {
 		startupLog("another instance owns the lock, exiting")
 		return
@@ -75,7 +109,7 @@ func main() {
 	})
 	mygo.App.OnWindowAllClosed(func() {}) // Remain in the tray between captures.
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		if a.job != nil {
+		if a.job != nil || a.gifExports > 0 {
 			e.PreventDefault()
 			a.quitting = true
 			a.stop()
@@ -83,40 +117,24 @@ func main() {
 	})
 	mygo.App.WhenReady(func() {
 		startupLog("ready")
-		a.shotSaveFile = true
-		imeWatch.enabled.Store(loadIMEIdlePref())
-		imeWatch.install()
+		a.prefs = loadPrefs()
+		// Switching to English after a pause in typing is parked for now: the
+		// watcher stays in ime_windows.go but is neither installed nor offered.
+		// imeWatch.enabled.Store(loadIMEIdlePref())
+		// imeWatch.install()
 		i18n.Load()
-		if syncEnabledAtStart() {
-			if err := startClipboardSync(); err != nil {
-				syncDebug("start error: " + err.Error())
-				log.Print("剪贴板同步开启失败: ", err)
-			}
-		} else {
-			syncDebug("disabled at start")
-		}
-		a.startupItem = a.autostartMenuItem()
-		var err error
-		a.tray, err = mygo.NewTray(mygo.TrayOptions{Icon: trayPNG(), ToolTip: i18n.T("ClipRecorder · Ctrl+I 截图 / Ctrl+R 录制 / Ctrl+T 翻译"), Menu: a.trayMenu()})
-		if err != nil {
+		if err := a.installTray(); err != nil {
 			startupLog("tray failed: %v", err)
 			log.Print(err)
 			mygo.App.Quit()
 			return
 		}
-		a.tray.OnRightClick(func() {
-			if enabled, autostartErr := autostart.New().Enabled(); autostartErr == nil {
-				a.startupItem.SetChecked(enabled)
-			}
-			if a.syncItem != nil {
-				a.syncItem.SetChecked(syncClip.running)
-			}
-		})
 		for _, shortcut := range []struct {
 			key    string
 			action func()
 		}{
 			{"Alt+Space", a.beginLauncher},
+			// {"Ctrl+Alt+Space", a.beginWindowSwitcher},
 			{"Ctrl+I", func() { a.begin(false) }},
 			{"Ctrl+R", func() { a.begin(true) }},
 			{"Ctrl+T", a.beginTranslate},
@@ -124,13 +142,15 @@ func main() {
 			{"Ctrl+B", a.beginOCR},
 			{"Ctrl+Shift+T", a.stop},
 		} {
-			if err = mygo.GlobalShortcut.Register(shortcut.key, shortcut.action); err != nil {
+			if err := mygo.GlobalShortcut.Register(shortcut.key, shortcut.action); err != nil {
 				startupLog("shortcut %s: %v", shortcut.key, err)
 				a.notify(i18n.T("快捷键注册失败"), i18n.Tf("%s: %v，可从托盘菜单操作", shortcut.key, err))
-			} else if shortcut.key == "Alt+Space" {
-				startupLog("shortcut %s registered", shortcut.key)
+				shortcutErrors[shortcut.key] = err.Error()
 			}
 		}
+		// a.warmWindowSwitcher()
+		// a.installAltTab()
+		a.warmLauncher()
 		// A bounded real-window smoke check for local development.
 		if len(os.Args) > 1 && (os.Args[1] == "--smoke" || os.Args[1] == "--smoke-record") {
 			a.begin(os.Args[1] == "--smoke-record")
@@ -144,6 +164,10 @@ func main() {
 	}
 	startupLog("exiting")
 }
+
+// shortcutErrors keeps the global shortcuts that could not be registered,
+// so the settings window can point them out.
+var shortcutErrors = map[string]string{}
 
 func (a *app) notify(title, body string) {
 	log.Printf("%s: %s", title, body)
@@ -168,17 +192,24 @@ func (a *app) beginSelectionMode(record, translate, ocr bool) {
 	// Screenshots and translation work during a recording; only a second
 	// recording has to wait.
 	if record && a.job != nil {
-		a.notify("正在录制", i18n.T("请先停止当前录制（Ctrl+Shift+T）再开始新的录制"))
+		a.notify(i18n.T("正在录制"), i18n.T("请先停止当前录制（Ctrl+Shift+T）再开始新的录制"))
 		return
 	}
 	a.closeTranslation()
+	a.closeQuickPanel()
+	a.closeResultCard()
 	bounds := capture.Desktop()
+	// The windows under the pointer are read before the overlay covers them;
+	// the monitors come last, as the target where no window is.
+	windows := append(visibleWindowRects(bounds), monitorRects()...)
 	snapshot, err := capture.Snapshot(bounds)
 	if err != nil {
 		a.notify(i18n.T("截图失败"), err.Error())
 		return
 	}
-	s := &selection{app: a, record: record, translate: translate, ocr: ocr, desktop: bounds, snapshot: snapshot, bitmap: ui.NewBitmap(snapshot), options: recording.DefaultOptions(), fpsIndex: 1, quality: qualityMedium}
+	s := &selection{app: a, record: record, translate: translate, ocr: ocr, desktop: bounds, snapshot: snapshot, bitmap: ui.NewBitmap(snapshot).Pixelated(),
+		windowRects: windows}
+	s.applyPrefs(a.prefs)
 	a.selection = s
 	s.window = mygo.NewWindow(mygo.WindowOptions{
 		Title: i18n.T("ClipRecorder · 选择区域"), Content: ui.View(s.view), Hidden: true,
@@ -199,14 +230,15 @@ func (a *app) beginSelectionMode(record, translate, ocr bool) {
 	s.window.Show()
 	s.window.Focus()
 }
-func (a *app) record(rect image.Rectangle, options recording.Options) {
+func (a *app) record(rect image.Rectangle, options recording.Options, exportGIF bool, thumb image.Image) {
 	path, err := recording.OutputPath()
 	if err != nil {
 		a.notify(i18n.T("录屏失败"), err.Error())
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &recordJob{cancel: cancel, options: options}
+	ctrl := recording.NewController()
+	j := &recordJob{cancel: cancel, ctrl: ctrl, options: options, exportGIF: exportGIF, thumb: thumb}
 	a.job = j
 	j.window = mygo.NewWindow(mygo.WindowOptions{
 		Title: i18n.T("ClipRecorder · 正在录制"), Content: ui.View(func(c *ui.Context) { a.recordView(c, j) }),
@@ -224,76 +256,149 @@ func (a *app) record(rect image.Rectangle, options recording.Options) {
 	}
 	j.window.OnClose(func(e *mygo.CloseEvent) { e.PreventDefault(); a.stop() })
 	j.window.ShowInactive()
+	a.registerRecordingShortcuts(j)
+	a.refreshTrayItems()
 	go func() {
-		err := recording.Record(ctx, rect, path, options, func(info recording.EncoderInfo) {
-			mygo.RunOnMain(func() { j.encoder = info; j.start = time.Now(); j.window.Invalidate() })
+		err := recording.RecordWithController(ctx, rect, path, options, ctrl, func(info recording.EncoderInfo) {
+			started := time.Now()
+			mygo.RunOnMain(func() { j.encoder = info; j.start = started; j.window.Invalidate(); a.refreshTrayItems() })
 		})
 		cancel()
 		mygo.RunOnMain(func() {
+			duration := j.elapsed(time.Now())
+			unregisterRecordingShortcuts()
 			a.job = nil
+			a.refreshTrayItems()
 			// Destroy bypasses the close listener that asks an active recording to stop.
 			j.window.Destroy()
 			if err != nil {
 				a.notify(i18n.T("录屏失败"), err.Error())
 			} else {
-				a.notify(i18n.T("录屏已保存"), path)
-				// The saved file's absolute path goes to the clipboard, so it can
-				// be pasted straight into a chat or a terminal.
-				if clipErr := copyTextToClipboard(path); clipErr != nil {
-					log.Print("复制录屏路径失败: ", clipErr)
-				}
-				if openErr := mygo.Shell.OpenPath(filepath.Dir(path)); openErr != nil {
-					a.notify(i18n.T("打开存放目录失败"), i18n.Tf("文件已保存至 %s：%v", path, openErr))
+				// One quiet card offers what to do with the file; nothing is
+				// copied or opened behind the user's back.
+				a.showResultCard(resultCardOptions{kind: resultVideo, path: path, thumb: j.thumb,
+					title: i18n.T("录屏已保存") + " · " + elapsedLabel(duration)})
+				if j.exportGIF {
+					a.exportRecordingGIF(path, j.thumb)
 				}
 			}
-			if a.quitting {
+			if a.quitting && a.gifExports == 0 {
 				mygo.App.Quit()
 			}
 		})
 	}()
 }
+
+// F1 pauses and F2 resumes only while a recording is running, so other apps
+// keep their own F1/F2 shortcuts the rest of the time.
+func (a *app) registerRecordingShortcuts(j *recordJob) {
+	if err := mygo.GlobalShortcut.Register("F1", func() {
+		if a.job == j {
+			a.pauseRecording()
+		}
+	}); err != nil {
+		log.Print("注册 F1 暂停录制失败: ", err)
+	}
+	if err := mygo.GlobalShortcut.Register("F2", func() {
+		if a.job == j {
+			a.resumeRecording()
+		}
+	}); err != nil {
+		log.Print("注册 F2 继续录制失败: ", err)
+	}
+}
+
+func unregisterRecordingShortcuts() {
+	mygo.GlobalShortcut.Unregister("F1")
+	mygo.GlobalShortcut.Unregister("F2")
+}
+
+func (a *app) pauseRecording() {
+	j := a.job
+	if j == nil || j.stopping || j.paused || j.start.IsZero() {
+		return
+	}
+	if j.ctrl != nil && !j.ctrl.Pause() {
+		return
+	}
+	j.paused = true
+	if j.window != nil {
+		j.window.Invalidate()
+	}
+	a.refreshTrayItems()
+}
+
+func (a *app) resumeRecording() {
+	j := a.job
+	if j == nil || j.stopping || !j.paused {
+		return
+	}
+	if j.ctrl != nil && !j.ctrl.Resume() {
+		return
+	}
+	j.paused = false
+	if j.window != nil {
+		j.window.Invalidate()
+	}
+	a.refreshTrayItems()
+}
+
 func (a *app) stop() {
 	if a.job == nil || a.job.stopping {
 		return
 	}
 	a.job.stopping = true
+	unregisterRecordingShortcuts()
+	elapsed := a.job.elapsed(time.Now())
+	a.job.exportGIF = a.job.exportGIF && elapsed > 0 && elapsed <= recording.GIFMaxDuration
 	a.job.cancel()
-	a.job.window.Invalidate()
+	if a.job.window != nil {
+		a.job.window.Invalidate()
+	}
 }
+
+// recordView is the floating bar of a recording: state, time, Pause/Resume
+// and Stop. The parameters stay out of sight in the tooltip.
 func (a *app) recordView(c *ui.Context, j *recordJob) {
 	toolTheme(c)
-	// Just shy of opaque: the transparent window shows no plate behind the
-	// corners, while the bar keeps its text readable over any content.
-	top, bottom := ui.RGBA(41, 48, 57, 0.96), ui.RGBA(26, 32, 40, 0.94)
-	root := ui.Row(c).Fill().Padding(13, 18).Gap(18).Radius(12).
-		Gradient(top, bottom, 180).Border(1, ui.RGBA(255, 255, 255, 0.22)).
-		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.12)).DragWindow()
+	now := time.Now()
+	root := ui.Row(c).Fill().Padding(0, 10, 0, 14).Gap(8).Radius(panelRadius).AlignItems(ui.Center).
+		Background(ui.RGBA(30, 36, 44, 0.96)).Border(1, ui.RGBA(255, 255, 255, 0.16)).DragWindow()
 	root.Children(func() {
 		label := i18n.T("准备录制…")
-		status := i18n.T("准备中")
+		dot := muted
+		textColor := ink
 		if !j.start.IsZero() {
-			status = i18n.T("录制中 · ") + i18n.T(j.encoder.Label())
-			seconds := int(time.Since(j.start).Seconds())
-			label = fmt.Sprintf("%02d:%02d", seconds/60, seconds%60)
-			c.After(time.Second)
+			elapsed := j.elapsed(now)
+			label = elapsedLabel(elapsed)
+			if j.paused {
+				dot, textColor = pauseAmber, ui.RGBA(242, 245, 248, 0.72)
+			} else {
+				dot = recordRed
+				c.After(time.Second - elapsed%time.Second)
+			}
 		}
 		if j.stopping {
-			label = i18n.T("正在保存…")
-			status = i18n.T("收尾中")
+			label, dot, textColor = i18n.T("正在保存…"), muted, ink
 		}
-		ui.Column(c).Grow(1).Gap(1).Children(func() {
-			ui.Row(c).Gap(7).Children(func() {
-				color := ui.RGB(255, 126, 138)
-				if j.stopping || j.start.IsZero() {
-					color = muted
-				}
-				ui.Box(c).Size(6, 6).Radius(3).Background(color)
-				ui.Text(c, status).FontSize(11).TextColor(muted).Tooltip(j.encoder.Name)
-			})
-			ui.Text(c, label).Font("Segoe UI, Microsoft YaHei UI").FontSize(24).FontWeight(500).FontFeatures("tnum").TextColor(ink)
-			ui.Text(c, fmt.Sprintf("%d fps · %s · %s", j.options.FPS, i18n.T(j.options.Quality.Label()), i18n.T(j.options.AudioLabel()))).FontSize(11).TextColor(muted)
+		detail := fmt.Sprintf("%s · %d fps · %s · %s", i18n.T(j.encoder.Label()), j.options.FPS, i18n.T(j.options.Quality.Label()), i18n.T(j.options.AudioLabel()))
+		if j.paused {
+			detail = i18n.T("已暂停") + " · " + detail
+		}
+		if j.exportGIF {
+			detail += " · GIF"
+		}
+		ui.Row(c).Grow(1).Gap(9).AlignItems(ui.Center).Tooltip(detail).Children(func() {
+			ui.Box(c).Size(10, 10).Radius(5).Background(dot)
+			ui.Text(c, label).Font(latinFont).FontSize(18).FontWeight(600).FontFeatures("tnum").TextColor(textColor).SingleLine()
 		})
-		ui.Box(c).Width(1).Height(42).Background(ui.RGBA(255, 255, 255, 0.12)).PassThrough()
+		if recordingPauseButton(c, j.paused, !j.stopping && !j.start.IsZero()).Clicked() {
+			if j.paused {
+				a.resumeRecording()
+			} else {
+				a.pauseRecording()
+			}
+		}
 		if recordingStopButton(c, !j.stopping).Clicked() {
 			a.stop()
 		}
@@ -324,19 +429,8 @@ func hasArg(args []string, want string) bool {
 	return false
 }
 
-// saveShotItem toggles writing a file copy (and its path on the clipboard)
-// for every confirmed shot.
-func saveShotItem(a *app) *mygo.MenuItem {
-	// A real checkbox item: MyGo flips Checked before calling Click, and the
-	// menu shows the new state when it opens again.
-	item := &mygo.MenuItem{ID: "save-shot", Label: i18n.T("截图保存文件"), Type: mygo.MenuItemCheckbox, Checked: a.shotSaveFile}
-	item.Click = func(item *mygo.MenuItem, _ *mygo.Window) {
-		a.shotSaveFile = item.IsChecked()
-	}
-	return item
-}
-
-// imeIdleItem toggles switching to English after a pause in typing.
+// imeIdleItem toggles switching to English after a pause in typing. It is
+// not offered while the feature is parked; see WhenReady in main.
 func imeIdleItem() *mygo.MenuItem {
 	item := &mygo.MenuItem{ID: "ime-idle", Label: i18n.T("6 秒无键盘输入后切换英文输入法"), Type: mygo.MenuItemCheckbox, Checked: imeWatch.enabled.Load()}
 	item.Click = func(item *mygo.MenuItem, _ *mygo.Window) {
@@ -349,60 +443,4 @@ func imeIdleItem() *mygo.MenuItem {
 		}
 	}
 	return item
-}
-
-// trayMenu builds the tray menu in the current language. It is rebuilt when the
-// language changes.
-func (a *app) trayMenu() *mygo.Menu {
-	// Rebuilt with the menu, so its labels follow the language too. The items
-	// are built first: the literal below would otherwise read a.syncItem before
-	// syncMenuItem had a chance to set it.
-	a.startupItem = a.autostartMenuItem()
-	syncItem := syncMenuItem(a)
-	return mygo.NewMenu([]*mygo.MenuItem{
-		{Label: i18n.T("启动应用  ·  Alt+Space"), Click: func(*mygo.MenuItem, *mygo.Window) { a.beginLauncher() }},
-		{Label: i18n.T("截图  ·  Ctrl+I"), Click: func(*mygo.MenuItem, *mygo.Window) { a.begin(false) }},
-		{Label: i18n.T("开始录制  ·  Ctrl+R"), Click: func(*mygo.MenuItem, *mygo.Window) { a.begin(true) }},
-		{Label: i18n.T("框选翻译  ·  Ctrl+T"), Click: func(*mygo.MenuItem, *mygo.Window) { a.beginTranslate() }},
-		{Label: i18n.T("屏幕取色  ·  Ctrl+Q"), Click: func(*mygo.MenuItem, *mygo.Window) { a.beginColorPicker() }},
-		{Label: i18n.T("文字识别  ·  Ctrl+B"), Click: func(*mygo.MenuItem, *mygo.Window) { a.beginOCR() }},
-		{Label: i18n.T("停止录制  ·  Ctrl+Shift+T"), Click: func(*mygo.MenuItem, *mygo.Window) { a.stop() }},
-		mygo.Separator(),
-		a.startupItem,
-		saveShotItem(a),
-		syncItem,
-		syncPairingMenuItem(a),
-		imeIdleItem(),
-		{Label: i18n.T("设置 DeepSeek Key…"), Click: func(*mygo.MenuItem, *mygo.Window) { a.showKeyDialog(nil) }},
-		mygo.Separator(),
-		languageItem(a),
-		mygo.Separator(),
-		{Label: i18n.T("退出"), Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
-	})
-}
-
-// languageItem is the submenu for the interface language.
-func languageItem(a *app) *mygo.MenuItem {
-	var items []*mygo.MenuItem
-	for _, lang := range i18n.Languages {
-		language := lang
-		item := &mygo.MenuItem{ID: "lang-" + string(language), Label: language.Label(), Type: mygo.MenuItemRadio, Checked: i18n.Current() == language}
-		item.Click = func(*mygo.MenuItem, *mygo.Window) {
-			if err := i18n.Set(language); err != nil {
-				log.Print("保存语言设置失败: ", err)
-			}
-			a.refreshTray()
-		}
-		items = append(items, item)
-	}
-	return &mygo.MenuItem{Label: i18n.T("语言"), Submenu: items}
-}
-
-// refreshTray re-renders the tray menu after the language changed.
-func (a *app) refreshTray() {
-	if a.tray == nil {
-		return
-	}
-	a.tray.SetMenu(a.trayMenu())
-	a.tray.SetToolTip(i18n.T("ClipRecorder · Ctrl+I 截图 / Ctrl+R 录制 / Ctrl+T 翻译"))
 }

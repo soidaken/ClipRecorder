@@ -39,28 +39,39 @@ func (s *selection) applyAspect() {
 }
 
 func (s *selection) aspectControl(c *ui.Context) {
-	ui.Row(c).Gap(10).Children(func() {
-		ui.Text(c, i18n.T("比例")).TextColor(muted).Grow(1).Tooltip(i18n.T("默认自由框选；再次点击已选比例可取消限制"))
-		ui.Row(c).Padding(3).Gap(3).Radius(9).Background(ui.RGBA(0, 0, 0, 0.18)).Children(func() {
-			for i, ratio := range recordingRatios {
-				b := ui.ButtonBase(c.Key(ratio.label)).Size(48, 28).Radius(6).Cursor(ui.CursorPointer)
-				if b.Clicked() {
-					if s.aspect == i+1 {
-						s.aspect = 0
-					} else {
-						s.aspect = i + 1
-						s.applyAspect()
-					}
-				}
-				color := muted
-				if s.aspect == i+1 {
-					b.Background(ui.RGBA(255, 255, 255, 0.13)).Border(1, rim)
-					color = ink
-				}
-				b.Role(ui.RoleRadio).Checked(s.aspect == i+1).Children(func() {
-					ui.Text(c, ratio.label).Font("Segoe UI").FontSize(12).TextColor(color)
-				})
+	ui.Row(c).Padding(2).Gap(2).Radius(controlRadius + 1).Background(ui.RGBA(0, 0, 0, 0.2)).Children(func() {
+		item := func(key, label, font string, active bool, onClick func()) {
+			b := ui.ButtonBase(c.Key(key)).Height(28).Padding(0, 10).Radius(controlRadius).Cursor(ui.CursorPointer).
+				AlignItems(ui.Center).Justify(ui.Center)
+			if b.Clicked() {
+				onClick()
 			}
+			color := muted
+			if active {
+				b.Background(ui.RGBA(255, 255, 255, 0.14))
+				color = ink
+			} else if b.Hovered() {
+				b.Background(ui.RGBA(255, 255, 255, 0.06))
+			}
+			b.Role(ui.RoleRadio).Checked(active).Children(func() {
+				ui.Text(c, label).Font(font).FontSize(12).TextColor(color).SingleLine()
+			})
+		}
+		item("free", i18n.T("自由"), uiFont, s.aspect == 0, func() {
+			s.aspect = 0
+			s.ratioOpen = false
 		})
+		for i, ratio := range recordingRatios {
+			idx := i + 1
+			item(ratio.label, ratio.label, latinFont, s.aspect == idx, func() {
+				if s.aspect == idx {
+					s.aspect = 0
+				} else {
+					s.aspect = idx
+					s.applyAspect()
+				}
+				s.ratioOpen = false
+			})
+		}
 	})
 }

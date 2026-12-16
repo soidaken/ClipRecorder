@@ -10,13 +10,15 @@ import (
 )
 
 func TestAspectChoices(t *testing.T) {
-	img := image.NewRGBA(image.Rect(0, 0, 1000, 700))
-	s := &selection{record: true, selected: true, rect: ui.Rect{X: 100, Y: 30, W: 360, H: 200}, desktop: img.Bounds(), snapshot: img, bitmap: ui.NewBitmap(img), scale: 1, options: recording.DefaultOptions(), fpsIndex: 1, hardwareChecked: true}
-	tt := ui.NewTester(s.view, 1000, 700)
+	img := image.NewRGBA(image.Rect(0, 0, 1400, 700))
+	s := &selection{record: true, selected: true, rect: ui.Rect{X: 500, Y: 30, W: 360, H: 200}, desktop: img.Bounds(), snapshot: img, bitmap: ui.NewBitmap(img), scale: 1, options: recording.DefaultOptions(), hardwareChecked: true}
+	tt := ui.NewTester(s.view, 1400, 700)
 	if s.aspect != 0 {
 		t.Fatal("ratio must start unselected")
 	}
 	for i, ratio := range recordingRatios {
+		s.ratioOpen = true
+		tt.Frame()
 		if err := tt.Click(ratio.label); err != nil {
 			t.Fatal(err)
 		}
@@ -29,11 +31,13 @@ func TestAspectChoices(t *testing.T) {
 		}
 	}
 	before := s.rect
-	if err := tt.Click("1:1"); err != nil {
+	s.ratioOpen = true
+	tt.Frame()
+	if err := tt.Click("自由"); err != nil {
 		t.Fatal(err)
 	}
 	if s.aspect != 0 || s.rect != before {
-		t.Fatal("clicking selected ratio must restore free selection without resizing")
+		t.Fatal("choosing free must restore free selection without resizing")
 	}
 	for _, ratio := range recordingRatios {
 		r := fitAspect(ui.Rect{X: 950, Y: 650, W: 200, H: 200}, ratio.w/ratio.h, 1000, 700)

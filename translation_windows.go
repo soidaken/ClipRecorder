@@ -52,18 +52,23 @@ func (a *app) showKeyDialog(resume func()) {
 	}
 	d := &keyDialog{resume: resume}
 	a.keyDialog = d
-	d.window = mygo.NewWindow(mygo.WindowOptions{Title: i18n.T("DeepSeek 翻译设置"), Width: 460, Height: 260, Hidden: true, AlwaysOnTop: true, DisableResize: true,
+	d.window = mygo.NewWindow(mygo.WindowOptions{Title: i18n.T("DeepSeek 翻译设置"), Width: 480, Height: 300, Hidden: true, AlwaysOnTop: true, DisableResize: true, DisableMinimize: true, DisableMaximize: true,
 		Content: ui.View(func(c *ui.Context) {
-			toolTheme(c)
-			ui.Column(c).Fill().Padding(24).Gap(14).Background(ui.RGB(25, 31, 38)).Children(func() {
-				ui.Text(c, i18n.T("输入 DeepSeek API Key")).FontSize(18).FontWeight(600)
-				ui.Text(c, i18n.T("密钥加密保存在本机。框选内容以图片发送给 DeepSeek 识别并翻译。")).FontSize(12).TextColor(muted)
-				input := ui.TextInput(c, &d.key).Password().Placeholder("DeepSeek API Key").AutoFocus().Height(38).FillWidth()
+			t := settingsTheme(c)
+			ui.Column(c).Fill().Padding(24).Gap(12).Background(t.Background).Children(func() {
+				ui.Text(c, i18n.T("输入 DeepSeek API Key")).FontSize(20).FontWeight(600)
+				ui.Text(c, i18n.T("密钥加密保存在本机。框选内容以图片发送给 DeepSeek 识别并翻译，按 DeepSeek 的价格计费。")).FontSize(12).TextColor(t.TextMuted).Wrap()
+				ui.Link(c, i18n.T("在 DeepSeek 开放平台创建 Key"), "https://platform.deepseek.com/api_keys").FontSize(12)
+				input := ui.TextInput(c, &d.key).Password().Placeholder("sk-…").AutoFocus().FillWidth()
 				if d.message != "" {
-					ui.Text(c, d.message).FontSize(12).TextColor(ui.RGB(255, 160, 160))
+					ui.Text(c, d.message).FontSize(12).TextColor(t.Danger)
 				}
-				ui.Row(c).Gap(10).Children(func() {
-					if toolButton(c, i18n.T("确认并保存"), true, strings.TrimSpace(d.key) != "").Clicked() || input.Submitted() {
+				ui.Box(c).Grow(1)
+				ui.Row(c).Gap(8).Justify(ui.End).FillWidth().Children(func() {
+					if ui.Button(c, i18n.T("取消")).Clicked() {
+						d.window.Close()
+					}
+					if ui.PrimaryButton(c, i18n.T("保存")).Disabled(strings.TrimSpace(d.key) == "").Clicked() || input.Submitted() {
 						if err := translation.SaveKey(d.key); err != nil {
 							d.message = err.Error()
 							d.window.Invalidate()
@@ -74,9 +79,6 @@ func (a *app) showKeyDialog(resume func()) {
 						if d.resume != nil {
 							d.resume()
 						}
-					}
-					if toolButton(c, i18n.T("取消"), false, true).Clicked() {
-						d.window.Close()
 					}
 				})
 			})
@@ -230,17 +232,12 @@ func (a *app) startTranslation(img *image.RGBA, screenRect image.Rectangle) {
 
 // showTranslationToolbar stays outside the result whenever the desktop has room.
 func (a *app) showTranslationToolbar(o *translationOverlay, rect image.Rectangle) {
-	hintWidth := float32(0)
-	for _, label := range []string{"按 ESC 退出"} {
-		w, _ := ui.ShapeText(i18n.T(label), ui.Font{Family: uiFont, Size: 12}, 0).Size()
-		hintWidth = max(hintWidth, w+20)
-	}
-	minWidth := hintWidth + 24 + translationButtonWidth("复制原文", 118) + translationButtonWidth("复制译文", 118) + translationButtonWidth("保存", 86) + 16
+	minWidth := translationButtonWidth("复制原文", 104) + translationButtonWidth("复制译文", 104) + translationButtonWidth("保存…", 86) + 24
 	width := max(int(math.Ceil(float64(minWidth))), int(math.Ceil(float64(rect.Dx())/max(o.scale, 0.01))))
 	height := int(math.Ceil(float64(rect.Dy()) / max(o.scale, 0.01)))
 	o.toolbar = mygo.NewFlyout(mygo.FlyoutOptions{
 		Parent: o.window, Anchor: mygo.Rectangle{Width: width, Height: height},
-		Placement: mygo.PlacementBottomStart, Gap: 6, Width: width, Height: 84,
+		Placement: mygo.PlacementBottomStart, Gap: 6, Width: width, Height: 48,
 		Hidden: true, Content: ui.View(func(c *ui.Context) { a.translationToolbarView(c, o, rect) }),
 	})
 	o.toolbar.ShowInactive()
@@ -251,21 +248,19 @@ func translationButtonWidth(label string, minimum float32) float32 {
 	return max(minimum, w+36)
 }
 
-// The hint shares the screenshot selection chip; the save control stands alone.
+// The toolbar right-aligns under the result; the Esc hint already shows on
+// the result itself.
 func (a *app) translationToolbarView(c *ui.Context, o *translationOverlay, rect image.Rectangle) {
 	toolTheme(c)
-	label := i18n.T("按 ESC 退出")
-	layout := ui.ShapeText(label, ui.Font{Family: uiFont, Size: 12}, 0)
-	width, _ := layout.Size()
-	hintChipWithAlpha(c, ui.Rect{X: 0, Y: 12, W: width + 20, H: hintChipHeight}, label, 0.76)
-	ui.Row(c).Absolute().Right(0).Top(8).Gap(8).Children(func() {
+	ui.Row(c).Absolute().Right(0).Top(4).Gap(4).Padding(4).Radius(panelRadius).
+		Background(ui.RGBA(26, 31, 38, 0.95)).Border(1, ui.RGBA(255, 255, 255, 0.14)).Children(func() {
 		if translationCopyButton(c, "复制原文").Clicked() {
 			a.copyTranslationText(o, false)
 		}
 		if translationCopyButton(c, "复制译文").Clicked() {
 			a.copyTranslationText(o, true)
 		}
-		if toolButton(c, i18n.T("保存"), true, !o.saving).Width(translationButtonWidth("保存", 86)).Clicked() {
+		if toolButton(c, i18n.T("保存…"), true, !o.saving).Width(translationButtonWidth("保存…", 86)).Clicked() {
 			a.saveTranslation(o, rect)
 		}
 	})
@@ -276,14 +271,7 @@ func (a *app) translationToolbarView(c *ui.Context, o *translationOverlay, rect 
 }
 
 func translationCopyButton(c *ui.Context, label string) ui.Element {
-	b := toolButton(c, i18n.T(label), true, true).Width(translationButtonWidth(label, 118))
-	fill := ui.RGB(190, 229, 200)
-	if b.Pressed() {
-		fill = ui.RGB(135, 193, 151)
-	} else if b.Hovered() {
-		fill = ui.RGB(168, 215, 181)
-	}
-	return b.Background(fill).Border(1, ui.RGBA(255, 255, 255, 0.35))
+	return toolButton(c, i18n.T(label), false, true).Width(translationButtonWidth(label, 104))
 }
 
 func translationText(blocks []translation.Block, translated bool) string {
@@ -336,19 +324,30 @@ func (a *app) saveTranslation(o *translationOverlay, rect image.Rectangle) {
 				return
 			}
 			shot, err := capture.Snapshot(rect)
-			if err == nil {
-				path := filepath.Join(translationSaveDir(), "translate_"+time.Now().Format("20060102_150405.000000000")+"_translated.png")
-				err = writePNG(path, shot)
-			}
-			o.saving = false
+			showWindow.Call(o.toolbar.NativeHandle(), 4)
 			if err != nil {
+				o.saving = false
 				o.showMessage(i18n.T("保存失败"))
 				log.Print("保存翻译结果失败: ", err)
-			} else {
-				o.showMessage(i18n.T("已保存到下载目录"))
+				return
 			}
-			showWindow.Call(o.toolbar.NativeHandle(), 4)
-			o.toolbar.Invalidate()
+			dir, _ := shotDir()
+			name := "translate_" + time.Now().Format("20060102_150405") + ".png"
+			saveImageAs(shot, o.window, i18n.T("保存翻译结果"), filepath.Join(dir, name), func(path string, err error) {
+				if a.translation != o {
+					return
+				}
+				o.saving = false
+				switch {
+				case err != nil:
+					o.showMessage(i18n.T("保存失败"))
+					log.Print("保存翻译结果失败: ", err)
+				case path != "":
+					o.showMessage(i18n.T("已保存"))
+				default:
+					o.toolbar.Invalidate()
+				}
+			})
 		})
 	}()
 }
@@ -422,13 +421,13 @@ func (o *translationOverlay) view(c *ui.Context) {
 	})
 }
 
-// translationMessage uses the same chip as the Esc hint, centred over the result.
+// translationMessage confirms a toolbar action on the toolbar's left.
 func translationMessage(c *ui.Context, text string) {
 	layout := ui.ShapeText(text, ui.Font{Family: uiFont, Size: 12}, 0)
 	w, h := layout.Size()
-	ui.Row(c).Absolute().Left(0).Right(0).Bottom(4).Justify(ui.Center).PassThrough().Children(func() {
+	ui.Row(c).Absolute().Left(0).Top(10).PassThrough().Children(func() {
 		ui.Box(c).Size(w+20, hintChipHeight).PassThrough().Draw(func(p *ui.Painter, box ui.Rect) {
-			p.Fill(box, ui.RGBA(20, 25, 32, 0.76), 8)
+			p.Fill(box, ui.RGBA(20, 25, 32, 0.9), panelRadius)
 			p.Stroke(box, ui.RGBA(255, 255, 255, 0.18), 8, 1)
 			p.TextLayout(layout, box.X+10, box.Y+(box.H-h)/2, ui.RGB(255, 255, 255))
 		})

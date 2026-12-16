@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -78,11 +79,6 @@ func TestAnnotationUndoTextMoveAndBlurPreview(t *testing.T) {
 	s.redoAnnotation()
 	if s.annotations[0].rect != moved {
 		t.Fatal("redo did not restore the moved position")
-	}
-	s.blurPending = true
-	s.undoAnnotation()
-	if s.blurPending || len(s.annotations) != 1 || s.annotations[0].rect != moved {
-		t.Fatal("undo must first cancel the pending blur")
 	}
 }
 
@@ -211,21 +207,21 @@ func TestPenCollectsStrokePoints(t *testing.T) {
 	}
 }
 
-func TestBlurBoxRequiresConfirmation(t *testing.T) {
+func TestBlurBoxAppliesAtOnce(t *testing.T) {
 	s := testSelection()
 	s.tool = toolBlur
 	s.handleAnnotationInput(120, 90, true, true)
 	s.handleAnnotationInput(260, 180, true, true)
 	s.handleAnnotationInput(260, 180, false, false)
-	if len(s.annotations) != 0 || !s.blurPending || s.blurPreview.blur == nil {
-		t.Fatal("blur should be previewed before confirmation")
+	if len(s.annotations) != 1 || s.annotations[0].kind != annotationBlur || s.annotations[0].blur == nil {
+		t.Fatal("blur must apply on release, with nothing to confirm")
 	}
-	if box := s.blurPreview.rect; box.W != 140 || box.H != 90 {
+	if box := s.annotations[0].rect; box.W != 140 || box.H != 90 {
 		t.Fatalf("blur box = %+v", box)
 	}
-	s.confirmBlurPreview()
-	if s.blurPending || len(s.annotations) != 1 || s.annotations[0].kind != annotationBlur {
-		t.Fatal("blur not committed")
+	s.undoAnnotation()
+	if len(s.annotations) != 0 {
+		t.Fatal("undo must take the blur back")
 	}
 }
 
@@ -296,18 +292,22 @@ func TestAnnotationToolTogglesOff(t *testing.T) {
 	}
 }
 
-func TestShotToolbarHasNoCancelButton(t *testing.T) {
-	s := testSelection()
-	tt := ui.NewTester(s.view, 400, 300)
-	if !tt.HasText("确认") {
+// wideSelection is a region on a desktop wide enough for the whole toolbar.
+func wideSelection() *selection {
+	snap := solidShot(1400, 800, color.RGBA{255, 255, 255, 255})
+	return &selection{desktop: snap.Bounds(), snapshot: snap, bitmap: ui.NewBitmap(snap), scale: 1,
+		selected: true, rect: ui.Rect{X: 400, Y: 100, W: 700, H: 400}, quality: qualityMedium}
+}
+
+func TestShotToolbarTools(t *testing.T) {
+	s := wideSelection()
+	tt := ui.NewTester(s.view, 1400, 800)
+	if !tt.HasText("复制") {
 		t.Fatal("copy button missing")
 	}
-	if !tt.HasText("Esc 取消") && !hasWhitePixels(tt, 400, 300) {
-		t.Fatal("bottom hint missing")
-	}
-	for _, text := range tt.Texts() {
-		if text == "取消" {
-			t.Fatal("cancel button must be gone from the shot toolbar")
+	for _, label := range []string{"标记区域", "箭头", "画笔", "文字", "序号标记", "模糊", "涂黑", "聚光"} {
+		if _, ok := tt.Find(label); !ok {
+			t.Fatalf("tool %q missing", label)
 		}
 	}
 	if err := tt.Click("画笔"); err != nil {
@@ -384,7 +384,6 @@ func TestBlurBoxHasRoundedCorners(t *testing.T) {
 	s.handleAnnotationInput(120, 90, true, true)
 	s.handleAnnotationInput(260, 190, true, true)
 	s.handleAnnotationInput(260, 190, false, false)
-	s.confirmBlurPreview()
 	box := s.annotations[0].rect
 	tt := ui.NewTester(s.view, 400, 300)
 	// The center is blurred, so the checker loses its contrast.
@@ -475,9 +474,9 @@ func TestDragInFromOutsideAddsNoBlurBox(t *testing.T) {
 func TestBlurDraftUsesYellowDashedOutline(t *testing.T) {
 	s := testSelection()
 	s.tool = toolBlur
-	s.drawing = true
-	s.blurDraft = ui.Rect{X: 100, Y: 80, W: 200, H: 120}
 	tt := ui.NewTester(s.view, 400, 300)
+	tt.Press(100, 80)
+	tt.Move(300, 200)
 	img := tt.Image()
 	runs, lit := 0, 0
 	was := false
@@ -506,15 +505,14 @@ func TestBlurDraftUsesYellowDashedOutline(t *testing.T) {
 func TestHintChipIsSolidAndReadable(t *testing.T) {
 	s := testSelection()
 	tt := ui.NewTester(s.view, 400, 300)
-	toolbarY := s.rect.Y + s.rect.H + 10
-	if toolbarY+54 > 300 {
-		toolbarY = max(8, s.rect.Y-64)
+	// The size chip above the region carries the Esc hint.
+	chip := ui.Rect{X: s.rect.X, Y: s.rect.Y - 32, W: 120, H: 24}
+	if !tt.HasText("Esc 取消") && !hasWhitePixels(tt, 400, 300) {
+		t.Fatal("Esc hint missing")
 	}
-	toolbarX := max(float32(8), min(400-352-8, s.rect.X+s.rect.W-352))
-	chip := s.hintChipAt(toolbarX, toolbarY)
 	white, minR, maxR := 0, 999, -1
-	for y := int(chip.Y) + 5; y < int(chip.Y+chip.H)-5; y++ {
-		for x := int(chip.X) + 3; x < int(chip.X)+8; x++ {
+	for y := int(chip.Y) + 8; y < int(chip.Y+chip.H)-8; y++ {
+		for x := int(chip.X) + 5; x < int(chip.X)+9; x++ {
 			if x < 0 || y < 0 || x >= 400 || y >= 300 {
 				continue
 			}
@@ -779,28 +777,34 @@ func TestTextPreviewAndDrag(t *testing.T) {
 	}
 }
 
-func TestRoundedShadowCheckbox(t *testing.T) {
-	s := &selection{desktop: image.Rect(0, 0, 900, 600), snapshot: solidShot(900, 600, color.RGBA{255, 255, 255, 255}), scale: 1, selected: true, rect: ui.Rect{X: 60, Y: 60, W: 700, H: 400}, card: true}
-	s.bitmap = ui.NewBitmap(s.snapshot)
-	tt := ui.NewTester(s.view, 900, 600)
-	if !tt.HasText("圆角 + 悬浮") {
-		t.Fatal("checkbox label missing")
-	}
-	if err := tt.Click("圆角 + 悬浮"); err != nil {
+func TestMoreOptionsSetStyleQualityAndPath(t *testing.T) {
+	s := wideSelection()
+	tt := ui.NewTester(s.view, 1400, 800)
+	if err := tt.Click("更多选项"); err != nil {
 		t.Fatal(err)
 	}
-	if s.card {
-		t.Fatal("checkbox should disable rounded shadow")
+	if !s.moreOpen || !tt.HasText("浅色卡片") {
+		t.Fatalf("the more popover must open: %q", tt.Texts())
 	}
-	if err := tt.Click("圆角 + 悬浮"); err != nil {
+	if err := tt.Click("浅色卡片"); err != nil {
 		t.Fatal(err)
 	}
-	if !s.card {
-		t.Fatal("checkbox should enable rounded shadow")
+	if s.style != styleLightCard {
+		t.Fatalf("style = %v", s.style)
+	}
+	if err := tt.Click("高"); err != nil {
+		t.Fatal(err)
+	}
+	if s.quality != qualityHigh {
+		t.Fatalf("quality = %v", s.quality)
+	}
+	tt.Key(0, ui.KeyEscape)
+	if s.moreOpen || !s.selected {
+		t.Fatal("Escape must close the popover first and keep the region")
 	}
 }
 
-func TestBlurSwitchAndConfirm(t *testing.T) {
+func TestBlurAppliesOnReleaseInsideOnly(t *testing.T) {
 	s := testSelection()
 	for y := 0; y < 300; y++ {
 		for x := 0; x < 400; x++ {
@@ -813,75 +817,185 @@ func TestBlurSwitchAndConfirm(t *testing.T) {
 	}
 	s.bitmap = ui.NewBitmap(s.snapshot)
 	s.tool = toolBlur
-	tt := ui.NewTester(s.view, 400, 300)
-	tt.Press(120, 90)
-	tt.Move(260, 190)
-	tt.Release(260, 190)
-	if !s.blurPending || len(s.annotations) != 0 || !tt.HasText("切换") {
-		t.Fatal("preview controls missing")
-	}
-	if err := tt.Click("切换"); err != nil {
-		t.Fatal(err)
-	}
-	if !s.blurPreview.outside || len(s.annotations) != 0 {
-		t.Fatal("switch should preview outside only")
-	}
-	im := tt.Image()
-	inside := im.RGBAAt(160, 120)
-	outside := im.RGBAAt(80, 70)
-	if inside.R < 230 || outside.R < 80 || outside.R > 175 {
-		t.Fatalf("inside/outside preview incorrect: %v / %v", inside, outside)
-	}
-	tt.ClickAt(220, 217)
-	if s.blurPending || len(s.annotations) != 1 || !s.annotations[0].outside {
-		t.Fatalf("outside blur not confirmed: %+v", s.annotations)
+	s.handleAnnotationInput(120, 90, true, true)
+	s.handleAnnotationInput(260, 190, true, false)
+	s.handleAnnotationInput(260, 190, false, false)
+	if len(s.annotations) != 1 || s.annotations[0].outside {
+		t.Fatalf("blur must apply at once, inside the box: %+v", s.annotations)
 	}
 	s.capturing = true
-	im = ui.NewTester(s.view, 400, 300).Image()
-	inside = im.RGBAAt(160, 120)
-	outside = im.RGBAAt(80, 70)
-	if inside.R < 230 || outside.R < 80 || outside.R > 175 {
-		t.Fatalf("saved view differs: %v / %v", inside, outside)
+	im := ui.NewTester(s.view, 400, 300).Image()
+	inside, outside := im.RGBAAt(190, 140), im.RGBAAt(80, 70)
+	if inside.R < 80 || inside.R > 175 || (outside.R != 0 && outside.R != 255) {
+		t.Fatalf("inside/outside: %v / %v", inside, outside)
 	}
 }
 
-func TestDarkThemeCheckboxStartsOff(t *testing.T) {
-	s := &selection{desktop: image.Rect(0, 0, 1100, 700), snapshot: solidShot(1100, 700, color.RGBA{255, 255, 255, 255}), scale: 1, selected: true, rect: ui.Rect{X: 100, Y: 80, W: 850, H: 480}, card: true}
-	s.bitmap = ui.NewBitmap(s.snapshot)
-	tt := ui.NewTester(s.view, 1100, 700)
-	if s.darkCard || !tt.HasText("黑色主题") {
-		t.Fatal("dark theme should be visible and off")
+func TestSetAnnotationColorPicksOutline(t *testing.T) {
+	s := testSelection()
+	s.setAnnotationColor(ui.RGB(253, 216, 53))
+	if s.secondaryColor != ui.RGB(0, 0, 0) {
+		t.Fatal("light colors take a black outline")
 	}
-	if err := tt.Click("黑色主题"); err != nil {
+	s.setAnnotationColor(ui.RGB(33, 33, 33))
+	if s.secondaryColor != ui.RGB(255, 255, 255) {
+		t.Fatal("near-black takes a white outline")
+	}
+}
+
+func TestSpotlightFeathersOutsideAndKeepsInsideClear(t *testing.T) {
+	s := testSelection()
+	s.tool = toolSpotlight
+	s.handleAnnotationInput(120, 100, true, true)
+	s.handleAnnotationInput(240, 180, true, false)
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Box(c).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
+			p.Fill(r, ui.RGB(200, 200, 200), 0)
+			s.paintAnnotations(p)
+		})
+	}, 400, 300)
+	check := func() {
+		t.Helper()
+		img := tt.Image()
+		if center, outside, clipped := img.RGBAAt(180, 140).R, img.RGBAAt(80, 140).R, img.RGBAAt(20, 140).R; center != 200 || outside < 154 || outside > 158 || clipped != 200 {
+			t.Fatalf("spotlight center=%d outside=%d beyond selection=%d", center, outside, clipped)
+		}
+		for _, side := range [][3]image.Point{
+			{{110, 140}, {119, 140}, {130, 140}},
+			{{249, 140}, {240, 140}, {229, 140}},
+			{{180, 90}, {180, 99}, {180, 110}},
+			{{180, 189}, {180, 180}, {180, 169}},
+		} {
+			outer := img.RGBAAt(side[0].X, side[0].Y).R
+			edge := img.RGBAAt(side[1].X, side[1].Y).R
+			inner := img.RGBAAt(side[2].X, side[2].Y).R
+			if outer < 157 || edge <= outer || inner <= edge || inner >= 200 {
+				t.Errorf("feather across the drawn edge %v: outer=%d edge=%d inner=%d", side, outer, edge, inner)
+			}
+		}
+		for _, point := range []image.Point{{120, 100}, {239, 100}, {120, 179}, {239, 179}} {
+			if value := img.RGBAAt(point.X, point.Y).R; value < 161 || value > 165 {
+				t.Errorf("corner %v: expected a soft radial falloff, got %d", point, value)
+			}
+		}
+	}
+	check()
+	s.handleAnnotationInput(240, 180, false, false)
+	tt.Advance(0)
+	check()
+	s.undoAnnotation()
+	if s.hasAnnotations() {
+		t.Fatal("undo should remove the spotlight")
+	}
+	s.redoAnnotation()
+	s.handleAnnotationInput(70, 60, true, true)
+	s.handleAnnotationInput(100, 90, false, false)
+	if len(s.annotations) != 1 || s.annotations[0].rect.X != 70 {
+		t.Fatalf("redrawing should move the spotlight: %+v", s.annotations)
+	}
+	s.undoAnnotation()
+	if len(s.annotations) != 1 || s.annotations[0].rect.X != 120 {
+		t.Fatalf("undo should restore the previous spotlight: %+v", s.annotations)
+	}
+}
+
+func TestSpotlightToolbarAndAutomaticFeather(t *testing.T) {
+	s := wideSelection()
+	tt := ui.NewTester(s.view, 1400, 800)
+	if err := tt.Click("聚光"); err != nil {
 		t.Fatal(err)
 	}
-	if !s.darkCard {
-		t.Fatal("dark theme did not turn on")
+	if s.tool != toolSpotlight || tt.HasText("渐变宽度") {
+		t.Fatalf("unexpected spotlight toolbar: tool=%v texts=%v", s.tool, tt.Texts())
+	}
+	tt.Press(500, 200)
+	tt.Move(610, 270)
+	tt.Release(610, 270)
+	if len(s.annotations) != 1 || spotlightFeatherPixels(s.annotations[0].rect, s.scale) != 39 {
+		t.Fatalf("expected a spotlight with a 39 px feather: %+v", s.annotations)
+	}
+
+	for _, tc := range []struct {
+		box   ui.Rect
+		scale float64
+		want  int
+	}{
+		{ui.Rect{W: 10, H: 150}, 1, 6},
+		{ui.Rect{W: 500, H: 150}, 1, 83},
+		{ui.Rect{W: 75, H: 150}, 2, 83},
+		{ui.Rect{W: 800, H: 600}, 1, 120},
+	} {
+		if got := spotlightFeatherPixels(tc.box, tc.scale); got != tc.want {
+			t.Errorf("box %v at scale %g: got %d px, want %d", tc.box, tc.scale, got, tc.want)
+		}
 	}
 }
 
-func TestEscapeCancelsOnlyPendingBlur(t *testing.T) {
-	s := testSelection()
-	s.annotations = append(s.annotations, annotation{kind: annotationNumber, number: 1, rect: ui.Rect{X: 70, Y: 60, W: 24, H: 24}})
-	s.tool = toolBlur
-	tt := ui.NewTester(s.view, 400, 300)
-	tt.Press(120, 90)
-	tt.Move(260, 190)
-	tt.Release(260, 190)
-	if !s.blurPending {
-		t.Fatal("blur preview missing")
+func TestBlackoutFillsSolidBlackWith335Shadow(t *testing.T) {
+	dx, dy := blackoutShadowDelta()
+	// 335° at 3 px offset: +2.72 right, +1.27 down.
+	if dx < 2.6 || dx > 2.8 || dy < 1.1 || dy > 1.4 {
+		t.Fatalf("shadow delta at 335°: (%v, %v)", dx, dy)
 	}
-	tt.Key(0, ui.KeyEscape)
-	if s.blurPending || len(s.annotations) != 1 || s.annotations[0].kind != annotationNumber || !s.selected || s.tool != toolBlur {
-		t.Fatalf("escape must only cancel pending blur: %+v", s)
+	s := wideSelection()
+	tt := ui.NewTester(s.view, 1400, 800)
+	if err := tt.Click("涂黑"); err != nil {
+		t.Fatal(err)
 	}
-	if tt.HasText("切换") {
-		t.Fatal("preview controls remain after cancellation")
+	if s.tool != toolBlackout {
+		t.Fatalf("tool = %v, want toolBlackout", s.tool)
 	}
-	tt.Press(140, 100)
-	tt.Move(250, 180)
-	tt.Release(250, 180)
-	if !s.blurPending {
-		t.Fatal("must be able to start another blur")
+	tt.Press(500, 200)
+	tt.Move(660, 280)
+	tt.Release(660, 280)
+	if len(s.annotations) != 1 || s.annotations[0].kind != annotationBlackout {
+		t.Fatalf("blackout not committed: %+v", s.annotations)
+	}
+	img := tt.Image()
+	// Inside the box: solid pure black.
+	inside := img.RGBAAt(580, 240)
+	if inside.R != 0 || inside.G != 0 || inside.B != 0 {
+		t.Fatalf("inside must be solid black, got %+v", inside)
+	}
+	// 1 px right of the box (within the 2.72 px shadow): 85% black over white (~38).
+	shadow := img.RGBAAt(661, 240)
+	if shadow.R < 32 || shadow.R > 44 || shadow.G != shadow.R || shadow.B != shadow.R {
+		t.Fatalf("right shadow must be ~85%% black over white (~38), got %+v", shadow)
+	}
+	// Left and above the box: untouched white.
+	if left := img.RGBAAt(498, 240); left.R < 250 {
+		t.Fatalf("left side must have no shadow, got %+v", left)
+	}
+	if above := img.RGBAAt(580, 198); above.R < 250 {
+		t.Fatalf("top side must have no shadow, got %+v", above)
+	}
+	s.undoAnnotation()
+	if len(s.annotations) != 0 {
+		t.Fatal("undo must remove the blackout")
+	}
+	s.redoAnnotation()
+	if len(s.annotations) != 1 {
+		t.Fatal("redo must restore the blackout")
+	}
+}
+
+func TestBlurAndBlackoutHoverTooltips(t *testing.T) {
+	s := wideSelection()
+	tt := ui.NewTester(s.view, 1400, 800)
+	for _, tc := range []struct {
+		label, want string
+	}{
+		{"模糊", "仅适合弱化画面"},
+		{"涂黑", "彻底覆盖原像素"},
+	} {
+		r, ok := tt.Find(tc.label)
+		if !ok {
+			t.Fatalf("%q button missing", tc.label)
+		}
+		tt.Move(r.X+r.W/2, r.Y+r.H/2)
+		tt.Advance(700 * time.Millisecond)
+		if !tt.HasText(tc.want) {
+			t.Fatalf("hovering %q did not show %q: %q", tc.label, tc.want, tt.Texts())
+		}
 	}
 }

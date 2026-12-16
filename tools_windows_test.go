@@ -27,7 +27,7 @@ func TestOCRSelectionWaitsForDrag(t *testing.T) {
 	s.selected = false
 	s.ocr = true
 	tt := ui.NewTester(s.view, 400, 300)
-	if !tt.HasText("拖动框选文字区域，松开后识别并复制 · Esc / 右键取消") {
+	if !tt.HasText("拖动框选文字区域，松开后识别并复制 · Esc 取消") {
 		t.Fatal("OCR selection hint missing")
 	}
 	tt.Press(70, 60)

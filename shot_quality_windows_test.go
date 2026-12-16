@@ -29,16 +29,18 @@ func TestQualityDefaultsToMediumAndIsSelectable(t *testing.T) {
 	if qualityMedium.label() != "中" {
 		t.Fatalf("medium label: %s", qualityMedium.label())
 	}
-	s := testSelection()
-	s.desktop = image.Rect(0, 0, 1200, 300)
+	s := wideSelection()
 	s.quality = qualityMedium
-	tt := ui.NewTester(s.view, 1200, 300)
+	tt := ui.NewTester(s.view, 1400, 800)
+	if err := tt.Click("更多选项"); err != nil {
+		t.Fatal(err)
+	}
 	for _, label := range []string{"低", "中", "高"} {
 		if !tt.HasText(label) {
 			t.Fatalf("quality option %q missing", label)
 		}
 	}
-	if err := tt.Click("图片质量 低"); err != nil {
+	if err := tt.Click("低"); err != nil {
 		t.Fatal(err)
 	}
 	if s.quality != qualityLow {

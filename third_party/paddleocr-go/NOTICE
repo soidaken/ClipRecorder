@@ -1,0 +1,17 @@
+This project ports the text-detection postprocessing algorithm (probability-map
+binarization, box extraction, and box expansion) from PaddleOCR's
+`ppocr/postprocess/db_postprocess.py`, and is designed to run PaddleOCR's PP-OCRv5
+models. PaddleOCR is developed by Baidu/PaddlePaddle and released under the
+Apache License, Version 2.0 (https://github.com/PaddlePaddle/PaddleOCR). The port
+is a reimplementation using pure-Go geometry (convex hull, rotating calipers)
+rather than a direct code copy; see detect.go for details of what was adapted.
+
+This project uses github.com/ebitengine/purego (MIT License) to call into the
+ONNX Runtime C API without CGO. The ONNX Runtime shared library itself is not
+vendored or distributed by this repository - callers supply their own copy at
+runtime (see Options.RuntimeLibPath). ONNX Runtime is developed by Microsoft
+and released under the MIT License (https://github.com/microsoft/onnxruntime).
+
+The shape of the purego-based ONNX Runtime API binding was informed by
+github.com/shota3506/onnxruntime-purego (MIT License), used as a design
+reference only - this project does not depend on that module.

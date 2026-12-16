@@ -15,7 +15,15 @@ import (
 
 // Record blocks until cancellation, finalizing the MP4 before it returns.
 // ready is called only after the encoder and capture buffer are ready.
-func Record(ctx context.Context, rect image.Rectangle, path string, opts Options, ready func(EncoderInfo)) (err error) {
+func Record(ctx context.Context, rect image.Rectangle, path string, opts Options, ready func(EncoderInfo)) error {
+	return RecordWithController(ctx, rect, path, opts, nil, ready)
+}
+
+// RecordWithController records like Record, using ctrl to pause and resume.
+func RecordWithController(ctx context.Context, rect image.Rectangle, path string, opts Options, ctrl *Controller, ready func(EncoderInfo)) (err error) {
+	if ctrl == nil {
+		ctrl = NewController()
+	}
 	if err = opts.Validate(); err != nil {
 		return err
 	}
@@ -55,7 +63,7 @@ func Record(ctx context.Context, rect image.Rectangle, path string, opts Options
 	var packets <-chan audioPacket
 	audioFinished := false
 	if opts.HasAudio() {
-		audio, err = prepareAudio(opts)
+		audio, err = prepareAudio(opts, ctrl)
 		if err != nil {
 			return err
 		}
@@ -70,19 +78,26 @@ func Record(ctx context.Context, rect image.Rectangle, path string, opts Options
 			}
 		}()
 	}
-	t0 := time.Now()
+	t0, qpc0 := time.Now(), qpcNow()
+	ctrl.start(t0, qpc0)
 	if audio != nil {
-		audio.begin <- audioOrigin{time: t0, qpc: qpcNow()}
+		audio.begin <- audioOrigin{time: t0, qpc: qpc0}
 	}
 	if ready != nil {
 		ready(enc.info)
 	}
+	var lastVideoTS int64
+	hasVideo := false
 	writeVideo := func() error {
 		pixels, e := surface.Grab()
 		if e != nil {
 			return e
 		}
-		ts := time.Since(t0).Nanoseconds() / 100
+		ts := ctrl.Elapsed(time.Now()).Nanoseconds() / 100
+		if hasVideo && ts <= lastVideoTS {
+			ts = lastVideoTS + 1
+		}
+		lastVideoTS, hasVideo = ts, true
 		return enc.write(pixels, ts, 10000000/int64(opts.FPS))
 	}
 	if ctx.Err() != nil {
@@ -122,6 +137,9 @@ func Record(ctx context.Context, rect image.Rectangle, path string, opts Options
 		case <-ticker.C:
 			if err = drainAudio(); err != nil {
 				return err
+			}
+			if ctrl.Paused() {
+				continue
 			}
 			if err = writeVideo(); err != nil {
 				return err

@@ -35,11 +35,12 @@ type audioSession struct {
 	done    chan error
 	begin   chan audioOrigin
 	cancel  context.CancelFunc
+	ctrl    *Controller
 }
 
-func prepareAudio(opts Options) (*audioSession, error) {
+func prepareAudio(opts Options, ctrl *Controller) (*audioSession, error) {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &audioSession{packets: make(chan audioPacket, 256), done: make(chan error, 1), begin: make(chan audioOrigin, 1), cancel: cancel}
+	s := &audioSession{packets: make(chan audioPacket, 256), done: make(chan error, 1), begin: make(chan audioOrigin, 1), cancel: cancel, ctrl: ctrl}
 	ready := make(chan error, 1)
 	go func() {
 		err := s.run(ctx, opts, ready)
@@ -108,9 +109,17 @@ func (s *audioSession) run(ctx context.Context, opts Options, ready chan<- error
 		// waveform. Reserve 6dB per source while preserving single-source gain.
 		mixer.divisor = 2
 	}
-	poll := func() error {
+	poll := func(originQPC int64) error {
 		for _, d := range devices {
-			if e := d.read(mixer, origin.qpc); e != nil {
+			if e := d.read(mixer, originQPC); e != nil {
+				return fmt.Errorf("%s采集中断：%w", d.name, e)
+			}
+		}
+		return nil
+	}
+	discard := func() error {
+		for _, d := range devices {
+			if e := d.discard(); e != nil {
 				return fmt.Errorf("%s采集中断：%w", d.name, e)
 			}
 		}
@@ -127,23 +136,60 @@ func (s *audioSession) run(ctx context.Context, opts Options, ready chan<- error
 		}
 		return nil
 	}
+	snapshot := func(now time.Time) (paused bool, originQPC int64, elapsed time.Duration, gen uint64) {
+		if s.ctrl != nil {
+			return s.ctrl.audioSnapshot(now)
+		}
+		return false, origin.qpc, now.Sub(origin.time), 0
+	}
+	var lastGen uint64
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			end := time.Since(origin.time).Nanoseconds() * sampleRate / int64(time.Second)
-			if err = poll(); err != nil {
-				return err
+			paused, effOrigin, elapsed, gen := snapshot(time.Now())
+			if gen != lastGen {
+				for _, d := range devices {
+					d.clock = packetClock{}
+				}
+				lastGen = gen
 			}
+			if !paused {
+				if err = poll(effOrigin); err != nil {
+					return err
+				}
+			}
+			end := elapsed.Nanoseconds() * sampleRate / int64(time.Second)
 			return emit(max(int64(0), end))
 		case <-ticker.C:
-			if err = poll(); err != nil {
+			paused, effOrigin, elapsed, gen := snapshot(time.Now())
+			if gen != lastGen {
+				// Re-anchor every device to the shifted QPC timeline after a pause.
+				for _, d := range devices {
+					d.clock = packetClock{}
+				}
+				lastGen = gen
+			}
+			if paused {
+				// Keep draining WASAPI buffers so devices do not stall while paused,
+				// and flush any complete blocks captured up to the pause moment.
+				if err = discard(); err != nil {
+					return err
+				}
+				end := elapsed.Nanoseconds() * sampleRate / int64(time.Second)
+				end = end / blockFrames * blockFrames
+				if err = emit(max(int64(0), end)); err != nil {
+					return err
+				}
+				continue
+			}
+			if err = poll(effOrigin); err != nil {
 				return err
 			}
 			// Allow both endpoints time to deliver packets before filling missing
 			// positions with silence. Flush this tail when the user stops.
-			end := (time.Since(origin.time) - 80*time.Millisecond).Nanoseconds() * sampleRate / int64(time.Second)
+			end := (elapsed - 80*time.Millisecond).Nanoseconds() * sampleRate / int64(time.Second)
 			end = end / blockFrames * blockFrames
 			if err = emit(max(int64(0), end)); err != nil {
 				return err
@@ -211,6 +257,27 @@ func (d *audioDevice) close() {
 		d.client.Release()
 	}
 }
+func (d *audioDevice) discard() error {
+	for {
+		var size uint32
+		if err := d.capture.GetNextPacketSize(&size); err != nil {
+			return err
+		}
+		if size == 0 {
+			return nil
+		}
+		var data *byte
+		var frames, flags uint32
+		var position, qpc uint64
+		if err := d.capture.GetBuffer(&data, &frames, &flags, &position, &qpc); err != nil {
+			return err
+		}
+		if err := d.capture.ReleaseBuffer(frames); err != nil {
+			return err
+		}
+	}
+}
+
 func (d *audioDevice) read(mixer *audioMixer, originQPC int64) error {
 	for {
 		var size uint32

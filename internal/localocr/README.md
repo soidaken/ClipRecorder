@@ -1,6 +1,6 @@
 # Local OCR assets
 
-Ctrl+B uses go-ocr with the Chinese/English PP-OCRv4 detection and recognition models. All inference runs locally. The embedded files are extracted on first use to the user's ClipRecorder OCR cache; no model download is needed at runtime.
+Ctrl+B uses a locally maintained fork of Allod-Solutions/go-ocr with the Chinese/English PP-OCRv4 detection and recognition models. The pipeline follows PaddleOCR's detection preprocessing, DB-style box scoring and expansion, perspective crops, and recognition preprocessing; its pure-Go geometry is an adaptation rather than the official OpenCV implementation. All inference runs locally. The embedded files are extracted on first use to the user's ClipRecorder OCR cache; no model download is needed at runtime. The fork retains its license and attribution in third_party/paddleocr-go.
 
 Sources and SHA-256:
 

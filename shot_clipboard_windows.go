@@ -192,3 +192,17 @@ func utf16Bytes(s string) []byte {
 	}
 	return b
 }
+
+// copyFileToClipboard puts a file on the clipboard as Explorer copies one
+// (CF_HDROP), so it pastes as an attachment into chats and as a file into
+// folders.
+func copyFileToClipboard(path string) error {
+	const cfHDROP = uintptr(15)
+	name := utf16Bytes(path) // ends with one UTF-16 NUL
+	// DROPFILES: pFiles, pt.x, pt.y, fNC, fWide, then the double-NUL list.
+	header := make([]byte, 20)
+	header[0] = 20
+	header[16] = 1
+	data := append(append(header, name...), 0, 0)
+	return withClipboard(func() error { return setClipboardBytes(cfHDROP, data) })
+}

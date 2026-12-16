@@ -85,20 +85,18 @@ func TestImageToDIBIsOpaqueAndFlipped(t *testing.T) {
 	}
 }
 
-func TestCopyPathCheckboxUnticks(t *testing.T) {
-	img := image.NewRGBA(image.Rect(0, 0, 900, 600))
-	// beginSelection starts every shot with the path ticked.
-	s := &selection{desktop: img.Bounds(), snapshot: img, bitmap: ui.NewBitmap(img), scale: 1,
-		selected: true, rect: ui.Rect{X: 60, Y: 40, W: 700, H: 400}, quality: qualityMedium, card: true, copyPath: true}
-	tt := ui.NewTester(s.view, 900, 600)
-	if !tt.HasText("复制路径") {
-		t.Fatal("path checkbox missing from the toolbar")
+func TestCopyPathSwitchInMoreOptions(t *testing.T) {
+	s := wideSelection()
+	s.copyPath = true
+	tt := ui.NewTester(s.view, 1400, 800)
+	if err := tt.Click("更多选项"); err != nil {
+		t.Fatal(err)
 	}
-	if err := tt.Click("复制路径"); err != nil {
+	if err := tt.Click("同时复制文件路径"); err != nil {
 		t.Fatal(err)
 	}
 	if s.copyPath {
-		t.Fatalf("checkbox did not untick, copyPath=%v", s.copyPath)
+		t.Fatalf("switch did not turn off, copyPath=%v", s.copyPath)
 	}
 }
 
@@ -163,7 +161,7 @@ func toNRGBA(src *image.RGBA) *image.NRGBA {
 	return out
 }
 
-func TestSaveShotAlsoCopiesToDownloads(t *testing.T) {
+func TestSaveShotWritesOnlyTheAppFolder(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOME", home)
@@ -182,13 +180,8 @@ func TestSaveShotAlsoCopiesToDownloads(t *testing.T) {
 	if !strings.Contains(path, filepath.Join("Pictures", "ClipRecorder")) {
 		t.Fatalf("primary copy location: %s", path)
 	}
-	download := filepath.Join(home, "Downloads", filepath.Base(path))
-	copied, err := os.ReadFile(download)
-	if err != nil {
-		t.Fatalf("downloads copy missing: %v", err)
-	}
-	if !bytes.Equal(copied, buf.Bytes()) {
-		t.Fatal("downloads copy differs from the saved shot")
+	if _, err := os.Stat(filepath.Join(home, "Downloads", filepath.Base(path))); err == nil {
+		t.Fatal("shots must no longer be duplicated into Downloads")
 	}
 }
 

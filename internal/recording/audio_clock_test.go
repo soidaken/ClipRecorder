@@ -53,6 +53,16 @@ func TestPacketClockPreservesRealGaps(t *testing.T) {
 	}
 }
 
+func TestPacketClockHandlesConvertedDevicePositions(t *testing.T) {
+	var c packetClock
+	for i := 0; i < 200; i++ {
+		got := c.place(uint64(i*441), int64(i*480), 480, true)
+		if got != int64(i*480) {
+			t.Fatalf("packet %d starts at %d", i, got)
+		}
+	}
+}
+
 func TestTwoSourceMixHasHeadroom(t *testing.T) {
 	m := newMixer()
 	m.divisor = 2

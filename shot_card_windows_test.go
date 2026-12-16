@@ -71,18 +71,17 @@ func TestShotCardFloatsWithShadowOnly(t *testing.T) {
 
 func TestPrepareCopyHonoursCardToggle(t *testing.T) {
 	src := solidShot(800, 600, color.RGBA{10, 10, 200, 255})
-	s := &selection{quality: qualityMedium, card: true}
-	if got := prepareCopy(src, s.quality, s.card, false).Bounds().Dx(); got <= 800 {
+	quality, card := qualityMedium, true
+	if got := prepareCopy(src, quality, card, false).Bounds().Dx(); got <= 800 {
 		t.Fatalf("card must pad the copy: %d", got)
 	}
-	s.card = false
-	if got := prepareCopy(src, s.quality, s.card, false).Bounds().Dx(); got != 800 {
+	card = false
+	if got := prepareCopy(src, quality, card, false).Bounds().Dx(); got != 800 {
 		t.Fatalf("without the card the copy must stay 1:1: %d", got)
 	}
-	s.quality = qualityLow
-	s.card = true
+	quality, card = qualityLow, true
 	wide := solidShot(3000, 1000, color.RGBA{10, 10, 200, 255})
-	out := prepareCopy(wide, s.quality, s.card, false).Bounds()
+	out := prepareCopy(wide, quality, card, false).Bounds()
 	if out.Dx() <= lowQualityLongestSide || out.Dx() > lowQualityLongestSide+400 {
 		t.Fatalf("low quality card size: %v", out)
 	}

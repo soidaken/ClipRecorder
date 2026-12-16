@@ -12,118 +12,91 @@ import (
 	"cliprecorder/internal/recording"
 
 	"cliprecorder/internal/i18n"
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
 func TestScreenshotToolbarFollowsLanguage(t *testing.T) {
 	previous := i18n.Current()
 	t.Cleanup(func() { i18n.Use(previous) })
-
-	img := image.NewRGBA(image.Rect(0, 0, 900, 600))
-	s := &selection{desktop: img.Bounds(), snapshot: img, bitmap: ui.NewBitmap(img), scale: 1,
-		selected: true, rect: ui.Rect{X: 60, Y: 40, W: 700, H: 400}, quality: qualityMedium, card: true}
-
-	i18n.Use(i18n.EN)
-	tt := ui.NewTester(s.view, 900, 600)
-	for _, text := range []string{"Done", "Copy path", "Low", "Med", "High"} {
-		if !tt.HasText(text) {
-			t.Fatalf("English toolbar is missing %q", text)
+	for _, lang := range []i18n.Lang{i18n.EN, i18n.JA, i18n.ZHHant} {
+		i18n.Use(lang)
+		s := wideSelection()
+		tt := ui.NewTester(s.view, 1400, 800)
+		for _, source := range []string{"复制", "画笔", "箭头", "颜色", "更多选项"} {
+			want := i18n.T(source)
+			if want == source {
+				t.Fatalf("%s: %q has no translation", lang, source)
+			}
+			if _, ok := tt.Find(want); !ok && !tt.HasText(want) {
+				t.Fatalf("%s: toolbar is missing %q", lang, want)
+			}
 		}
-	}
-	if tt.HasText("确认") || tt.HasText("复制路径") {
-		t.Fatal("Chinese labels survived the English switch")
-	}
-
-	i18n.Use(i18n.JA)
-	tt = ui.NewTester(s.view, 900, 600)
-	if !tt.HasText("確認") || !tt.HasText("パスをコピー") {
-		t.Fatal("Japanese toolbar labels missing")
-	}
-
-	i18n.Use(i18n.ZHHant)
-	tt = ui.NewTester(s.view, 900, 600)
-	if !tt.HasText("確認") || !tt.HasText("複製路徑") {
-		t.Fatal("Traditional Chinese toolbar labels missing")
-	}
-}
-
-func TestRecordingPanelFollowsLanguage(t *testing.T) {
-	previous := i18n.Current()
-	t.Cleanup(func() { i18n.Use(previous) })
-	i18n.Use(i18n.EN)
-	img := image.NewRGBA(image.Rect(0, 0, 900, 700))
-	s := &selection{record: true, desktop: img.Bounds(), snapshot: img, bitmap: ui.NewBitmap(img), scale: 1,
-		selected: true, rect: ui.Rect{X: 100, Y: 100, W: 400, H: 300}, quality: qualityMedium, hardwareChecked: true}
-	tt := ui.NewTester(s.view, 900, 700)
-	for _, text := range []string{"Screen recording", "System audio", "Microphone", "Frame rate", "Quality", "Encoder", "Start recording"} {
-		if !tt.HasText(text) {
-			t.Fatalf("English recording panel is missing %q", text)
+		if tt.HasText("复制") {
+			t.Fatalf("%s: Chinese label survived the switch", lang)
 		}
 	}
 }
 
-func TestTrayItemLabelsFollowLanguage(t *testing.T) {
+func TestRecordingToolbarFollowsLanguage(t *testing.T) {
 	previous := i18n.Current()
 	t.Cleanup(func() { i18n.Use(previous) })
-
-	a := &app{shotSaveFile: true}
-	i18n.Use(i18n.JA)
-	items := []*mygo.MenuItem{a.autostartMenuItem(), saveShotItem(a), imeIdleItem()}
-	want := []string{"スタートアップ", "撮影画像を保存", "6 秒入力が無ければ英語入力"}
-	for i, item := range items {
-		if item.Label != want[i] {
-			t.Fatalf("item %d label = %q, want %q", i, item.Label, want[i])
+	for _, lang := range []i18n.Lang{i18n.EN, i18n.JA} {
+		i18n.Use(lang)
+		img := image.NewRGBA(image.Rect(0, 0, 1400, 900))
+		s := &selection{record: true, desktop: img.Bounds(), snapshot: img, bitmap: ui.NewBitmap(img), scale: 1,
+			selected: true, rect: ui.Rect{X: 300, Y: 100, W: 800, H: 500}, options: recording.DefaultOptions(), hardwareChecked: true}
+		tt := ui.NewTester(s.view, 1400, 900)
+		for _, source := range []string{"系统声音", "麦克风", "标准", "高清", "极清", "开始录制", "自由比例"} {
+			if want := i18n.T(source); !tt.HasText(want) {
+				t.Fatalf("%s: recording toolbar is missing %q in %q", lang, want, tt.Texts())
+			}
+		}
+		if tt.HasText("开始录制") || tt.HasText("系统声音") {
+			t.Fatalf("%s: Chinese labels survived the switch", lang)
 		}
 	}
+}
 
-	i18n.Use(i18n.EN)
-	a2 := &app{shotSaveFile: true}
-	if got := saveShotItem(a2).Label; got != "Save shots to disk" {
-		t.Fatalf("english label: %q", got)
+func TestTrayMenuFollowsLanguage(t *testing.T) {
+	previous := i18n.Current()
+	t.Cleanup(func() { i18n.Use(previous) })
+	i18n.Use(i18n.JA)
+	a := &app{}
+	a.trayMenu()
+	if a.menuItems.record.Label != "録画開始" || a.menuItems.stop.Label != "録画停止" {
+		t.Fatalf("menu labels: %q %q", a.menuItems.record.Label, a.menuItems.stop.Label)
 	}
+	if a.menuItems.record.Accelerator != "Ctrl+R" || a.menuItems.stop.Accelerator != "Ctrl+Shift+T" {
+		t.Fatal("shortcuts belong in the accelerator column")
+	}
+	a.refreshTrayItems()
+	if !a.menuItems.record.IsVisible() || a.menuItems.stop.IsVisible() {
+		t.Fatal("only Start shows while nothing records")
+	}
+	a.job = &recordJob{start: time.Now().Add(-5 * time.Second)}
+	a.refreshTrayItems()
+	if a.menuItems.record.IsVisible() || !a.menuItems.stop.IsVisible() || !strings.Contains(a.menuItems.stop.Label, "00:05") {
+		t.Fatalf("recording: stop must show with the time: %q", a.menuItems.stop.Label)
+	}
+	i18n.Use(i18n.EN)
 	if got := imeIdleItem().Label; got != "English after 6 s without typing" {
 		t.Fatalf("english ime label: %q", got)
-	}
-}
-
-func TestRecordingPanelTranslatesRatioAndStatus(t *testing.T) {
-	previous := i18n.Current()
-	t.Cleanup(func() { i18n.Use(previous) })
-	i18n.Use(i18n.JA)
-	img := image.NewRGBA(image.Rect(0, 0, 900, 700))
-	s := &selection{record: true, desktop: img.Bounds(), snapshot: img, bitmap: ui.NewBitmap(img), scale: 1,
-		selected: true, rect: ui.Rect{X: 100, Y: 100, W: 400, H: 300}, quality: qualityMedium, hardwareChecked: true}
-	tt := ui.NewTester(s.view, 900, 700)
-	for _, text := range []string{"アスペクト比", "録画開始", "フレームレート", "画質", "エンコード"} {
-		if !tt.HasText(text) {
-			t.Fatalf("Japanese recording panel is missing %q", text)
-		}
-	}
-	if tt.HasText("比例") || tt.HasText("开始录制") {
-		t.Fatal("Chinese labels survived the Japanese switch")
 	}
 }
 
 func TestRecordingBarFollowsLanguage(t *testing.T) {
 	previous := i18n.Current()
 	t.Cleanup(func() { i18n.Use(previous) })
-	i18n.Use(i18n.JA)
+	i18n.Use(i18n.EN)
 
 	a := &app{}
 	job := &recordJob{start: time.Now().Add(-65 * time.Second), options: recording.DefaultOptions()}
-	tt := ui.NewTester(func(c *ui.Context) { a.recordView(c, job) }, 420, 120)
-	if !tt.HasText("ソフトウェアエンコード") {
-		t.Fatalf("encoder label not translated: %q", tt.Texts())
+	tt := ui.NewTester(func(c *ui.Context) { a.recordView(c, job) }, recordingBarWidth, recordingBarHeight)
+	if !tt.HasText("Stop") || !tt.HasText("01:05") {
+		t.Fatalf("bar must show Stop and the time: %q", tt.Texts())
 	}
-	if !tt.HasText("高画質") || !tt.HasText("システム音声") {
-		t.Fatalf("quality/audio labels not translated: %q", tt.Texts())
-	}
-	if !tt.HasText("停止") {
-		t.Fatalf("stop button not translated: %q", tt.Texts())
-	}
-	if tt.HasText("录制中") || tt.HasText("高清") {
-		t.Fatal("Chinese labels survived the Japanese switch")
+	if tt.HasText("停止") {
+		t.Fatal("Chinese label survived the switch")
 	}
 }
 
@@ -161,23 +134,5 @@ func TestNoHardcodedChineseLabels(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-func TestPairingQRCodeIsGenerated(t *testing.T) {
-	previous := syncClip.qr
-	previousLine := syncClip.qrLine
-	t.Cleanup(func() { syncClip.qr, syncClip.qrLine = previous, previousLine })
-
-	first := syncQRCode()
-	if first == nil {
-		t.Fatal("no QR code for the pairing line")
-	}
-	w, h := first.Size()
-	if w < 100 || h < 100 {
-		t.Fatalf("QR code too small: %dx%d", w, h)
-	}
-	if second := syncQRCode(); second != first {
-		t.Fatal("the QR code should be cached until the pairing line changes")
 	}
 }

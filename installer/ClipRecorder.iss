@@ -30,6 +30,7 @@ Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 [Files]
 Source: "..\dist\ClipRecorder.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\pinyin-LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "go-pinyin-LICENSE.txt"; Flags: ignoreversion
+Source: "..\icons\LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "fluentui-system-icons-LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\ClipRecorder"; Filename: "{app}\ClipRecorder.exe"; WorkingDir: "{app}"

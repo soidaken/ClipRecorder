@@ -2,21 +2,22 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"image"
 	_ "image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unsafe"
 
-	"cliprecorder/internal/capture"
 	"cliprecorder/internal/i18n"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/mozillazg/go-pinyin"
-	"golang.org/x/sys/windows"
 )
 
 type launcherEntry struct {
@@ -28,18 +29,59 @@ type launcherEntry struct {
 }
 type launcher struct {
 	window          *mygo.Window
-	backdrop        *ui.Bitmap
+	iconChecks      map[string]bool
 	query           string
-	entries         []launcherEntry
+	launching       bool
 	history         []launcherEntry
-	icons           map[string]*ui.Bitmap
-	iconPending     map[string]bool
-	loading         bool
 	message         string
 	selectedSection int // 0: search results, 1: history, -1: nothing
 	selectedIndex   int
 	selectedQuery   string
 	scrollSelection bool
+}
+
+// The tray process owns this cache. Workers publish changes on the UI thread.
+type launcherCache struct {
+	entries     []launcherEntry
+	results     map[string][]launcherEntry
+	history     []launcherEntry
+	icons       map[string]launcherIconData
+	iconOrder   []string
+	iconPending map[string]bool
+	refreshing  bool
+	indexed     bool
+}
+
+type launcherIconData struct {
+	bitmap *ui.Bitmap
+	digest [sha256.Size]byte
+}
+
+func (cache *launcherCache) search(query string) []launcherEntry {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query == "" {
+		return nil
+	}
+	if results, ok := cache.results[query]; ok {
+		return results
+	}
+	results := launcherResults(cache.entries, query)
+	if len(cache.results) >= 64 || cache.results == nil {
+		cache.results = make(map[string][]launcherEntry)
+	}
+	cache.results[query] = results
+	return results
+}
+
+func (cache *launcherCache) setEntries(entries []launcherEntry) bool {
+	if slices.EqualFunc(cache.entries, entries, func(a, b launcherEntry) bool {
+		return a.Name == b.Name && a.Path == b.Path && a.ID == b.ID
+	}) {
+		return false
+	}
+	cache.entries = entries
+	clear(cache.results)
+	return true
 }
 
 const launcherWidth, launcherHeight = 600, 490
@@ -319,7 +361,7 @@ func collectLauncherEntries() []launcherEntry {
 		key := strings.ToLower(path)
 		if !seen[key] {
 			seen[key] = true
-			out = append(out, indexLauncherEntry(launcherEntry{Name: name, Path: path}))
+			out = append(out, launcherEntry{Name: name, Path: path})
 		}
 	}
 	roots := []string{filepath.Join(os.Getenv("APPDATA"), `Microsoft\Windows\Start Menu\Programs`), filepath.Join(os.Getenv("PROGRAMDATA"), `Microsoft\Windows\Start Menu\Programs`), filepath.Join(os.Getenv("USERPROFILE"), "Desktop"), filepath.Join(os.Getenv("PUBLIC"), "Desktop")}
@@ -360,7 +402,7 @@ func (a *app) beginLauncher() {
 		a.launcher.window.Focus()
 		return
 	}
-	l := &launcher{history: loadLauncherHistory(), icons: map[string]*ui.Bitmap{}, iconPending: map[string]bool{}, loading: true}
+	l := &launcher{history: a.launcherCache.history}
 	a.launcher = l
 	l.window = mygo.NewFlyout(mygo.FlyoutOptions{Tray: a.tray, Focusable: true, Width: launcherWidth, Height: launcherHeight, Hidden: true, Content: ui.View(func(c *ui.Context) { a.launcherView(c, l) })})
 	disableWindowAnimation(l.window)
@@ -377,48 +419,81 @@ func (a *app) beginLauncher() {
 		if a.launcher == l {
 			l.window.SetOpacity(1)
 			l.window.Focus()
+			l.iconChecks = make(map[string]bool)
+			l.window.Invalidate()
+			a.refreshLauncherEntries()
 		}
 	})
-	// Sample the desktop before showing the flyout, so the backdrop never
-	// captures the launcher itself. Re-sample whenever the launcher opens.
-	if area := centerLauncher(l.window); !area.Empty() {
-		if screen, err := capture.Snapshot(area); err == nil {
-			l.backdrop = ui.NewBitmap(blurRGBA(screen, 18*windowScale(l.window)))
-		}
-	}
+	centerLauncher(l.window)
 	l.window.ShowInactive()
 	centerLauncher(l.window)
+}
+
+func (a *app) warmLauncher() {
+	a.launcherCache.history = loadLauncherHistory()
+	for _, item := range a.launcherCache.history {
+		a.loadLauncherIcon(item.Path)
+	}
+	a.refreshLauncherEntries()
+}
+
+func (a *app) refreshLauncherEntries() {
+	cache := &a.launcherCache
+	if cache.refreshing {
+		return
+	}
+	cache.refreshing = true
+	cold := !cache.indexed
+	previous := cache.entries
 	go func() {
-		apps, _ := mygo.Shell.InstalledApps()
+		apps, err := mygo.Shell.InstalledApps()
+		if err != nil && !cold {
+			mygo.RunOnMain(func() { cache.refreshing = false })
+			return
+		}
+		indexes := make(map[string]launcherEntry, len(previous))
+		for _, entry := range previous {
+			indexes[entry.Name] = entry
+		}
+		reuseIndex := func(entry launcherEntry) launcherEntry {
+			if old, ok := indexes[entry.Name]; ok {
+				entry.searchPinyin, entry.pinyinPrefixes = old.searchPinyin, old.pinyinPrefixes
+				return entry
+			}
+			return indexLauncherEntry(entry)
+		}
 		entries := make([]launcherEntry, 0, len(apps))
 		names := map[string]bool{}
 		for _, app := range apps {
-			entries = append(entries, indexLauncherEntry(launcherEntry{Name: app.Name, Path: app.Path, ID: app.ID}))
+			entries = append(entries, reuseIndex(launcherEntry{Name: app.Name, Path: app.Path, ID: app.ID}))
 			names[strings.ToLower(app.Name)] = true
 		}
-		first := append([]launcherEntry(nil), entries...)
-		mygo.RunOnMain(func() {
-			if a.launcher == l {
-				l.entries = first
-				l.loading = false
-				l.window.Invalidate()
-			}
-		})
+		if cold && len(entries) > 0 {
+			first := slices.Clone(entries)
+			mygo.RunOnMain(func() {
+				if cache.setEntries(first) && a.launcher != nil {
+					a.launcher.window.Invalidate()
+				}
+			})
+		}
 		for _, entry := range collectLauncherEntries() {
 			if !names[strings.ToLower(entry.Name)] {
-				entries = append(entries, entry)
+				entries = append(entries, reuseIndex(entry))
 				names[strings.ToLower(entry.Name)] = true
 			}
 		}
 		mygo.RunOnMain(func() {
-			if a.launcher == l {
-				l.entries = entries
-				l.window.Invalidate()
+			cache.refreshing = false
+			cache.indexed = true
+			changed := cache.setEntries(entries)
+			if (cold || changed) && a.launcher != nil {
+				a.launcher.window.Invalidate()
 			}
 		})
 	}()
 }
-func centerLauncher(w *mygo.Window) image.Rectangle {
+
+func centerLauncher(w *mygo.Window) {
 	var pt struct{ X, Y int32 }
 	pickerCursor.Call(uintptr(unsafe.Pointer(&pt)))
 	mon, _, _ := user32.NewProc("MonitorFromPoint").Call(uintptr(uint64(uint32(pt.X))|uint64(uint32(pt.Y))<<32), 2)
@@ -430,53 +505,43 @@ func centerLauncher(w *mygo.Window) image.Rectangle {
 	info.Size = uint32(unsafe.Sizeof(info))
 	ok, _, _ := getMonitorInfo.Call(mon, uintptr(unsafe.Pointer(&info)))
 	if ok == 0 {
-		return image.Rectangle{}
+		return
 	}
 	work := image.Rect(int(info.Work.Left), int(info.Work.Top), int(info.Work.Right), int(info.Work.Bottom))
 	center := work.Min.Add(work.Size().Div(2))
-	var area image.Rectangle
 	for i := 0; i < 2; i++ {
 		scale := windowScale(w)
 		ww, hh := int(launcherWidth*scale), int(launcherHeight*scale)
 		ww = min(ww, work.Dx())
 		hh = min(hh, work.Dy())
-		area = image.Rect(center.X-ww/2, center.Y-hh/2, center.X-ww/2+ww, center.Y-hh/2+hh)
+		area := image.Rect(center.X-ww/2, center.Y-hh/2, center.X-ww/2+ww, center.Y-hh/2+hh)
 		placePhysical(w, area)
 	}
-	return area
 }
+
+var (
+	launcherAccent   = ui.RGB(94, 184, 230)
+	launcherMuted    = ui.RGB(133, 152, 168)
+	launcherHairline = ui.RGBA(220, 235, 245, 0.09)
+)
+
 func (a *app) launcherView(c *ui.Context, l *launcher) {
 	toolTheme(c)
 	if c.Shortcut(0, ui.KeyEscape) {
 		l.window.Close()
 		return
 	}
-	results := launcherResults(l.entries, l.query)
-	l.syncSelection(results)
-	panel := ui.Column(c).Fill().Padding(18, 20).Gap(12)
+	panel := ui.Column(c).Fill()
 	panel.Draw(func(p *ui.Painter, r ui.Rect) {
-		p.Clip(r, 22, func() {
-			if l.backdrop != nil {
-				p.Image(l.backdrop, r, ui.FillBox)
-				p.Fill(r, ui.RGBA(12, 20, 30, 0.67), 22)
-			} else {
-				p.Fill(r, ui.RGB(22, 30, 40), 22)
-			}
-		})
-		p.Stroke(ui.Rect{X: r.X + 0.5, Y: r.Y + 0.5, W: r.W - 1, H: r.H - 1}, ui.RGBA(220, 235, 245, 0.22), 21.5, 1)
+		p.Fill(r, ui.RGBA(16, 23, 32, 0.97), 20)
+		p.Stroke(ui.Rect{X: r.X + 0.5, Y: r.Y + 0.5, W: r.W - 1, H: r.H - 1}, ui.RGBA(220, 235, 245, 0.18), 19.5, 1)
 	})
 	panel.Children(func() {
+		// Header: a borderless, oversized search line like a command palette.
 		var input ui.Element
-		search := ui.Row(c).Height(56).FillWidth().Padding(0, 17).Gap(13).AlignItems(ui.Center)
-		search.Draw(func(p *ui.Painter, r ui.Rect) {
-			// Draw the complete silhouette as a rounded vector, including the
-			// outline, rather than clipping a rectangular text-input background.
-			p.Fill(r, ui.RGBA(20, 28, 38, 0.97), 16)
-			p.Stroke(ui.Rect{X: r.X + 0.5, Y: r.Y + 0.5, W: r.W - 1, H: r.H - 1}, ui.RGBA(170, 208, 230, 0.52), 15.5, 1)
-		})
-		search.Children(func() {
-			ui.Icon(c, launcherSearchIcon).FontSize(20).TextColor(ui.RGB(155, 205, 228)).Shrink(0)
-			input = ui.TextInputBase(c, &l.query).Placeholder(i18n.T("搜索应用名称或 EXE 文件名")).AutoFocus().FocusRing(false).Font(uiFont).FontSize(15).TextColor(ink).MinWidth(0).Height(42).Grow(1)
+		ui.Row(c).Height(64).FillWidth().Padding(0, 24).Gap(14).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Icon(c, launcherSearchIcon).FontSize(22).TextColor(launcherAccent).Shrink(0)
+			input = ui.TextInputBase(c, &l.query).Placeholder(i18n.T("搜索应用名称或 EXE 文件名")).AutoFocus().FocusRing(false).Font(uiFont).FontSize(18).TextColor(ink).MinWidth(0).Height(44).Grow(1)
 			composing := input.Composing()
 			input.OnTextKey(func(ev ui.TextKey) bool {
 				if composing {
@@ -486,93 +551,143 @@ func (a *app) launcherView(c *ui.Context, l *launcher) {
 					}
 					return false
 				}
+				if ev.Key == ui.KeyEnter && ev.Mods == ui.Ctrl|ui.Shift {
+					current := a.launcherCache.search(l.query)
+					l.syncSelection(current)
+					if selected, ok := l.selectedEntry(current); ok {
+						a.launchEntry(l, selected, true)
+					}
+					return true
+				}
 				if ev.Mods != 0 {
 					return false
 				}
 				switch ev.Key {
 				case ui.KeyLeft, ui.KeyRight, ui.KeyUp, ui.KeyDown:
-					current := launcherResults(l.entries, l.query)
+					current := a.launcherCache.search(l.query)
 					l.syncSelection(current)
 					l.moveSelection(ev.Key, current)
 					return true
 				}
 				return false
 			})
-			ui.Text(c, "ESC").FontSize(10).FontWeight(600).TextColor(ui.RGB(169, 188, 203)).Padding(4, 7).Radius(6).Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.10))
 		})
+		launcherDivider(c)
 		// An input event can change the query while building the input.
-		results = launcherResults(l.entries, l.query)
+		results := a.launcherCache.search(l.query)
 		l.syncSelection(results)
 		if input.Submitted() {
 			if selected, ok := l.selectedEntry(results); ok {
-				a.launchEntry(l, selected)
+				a.launchEntry(l, selected, false)
 				return
 			}
 		}
 		ui.Scroll(c).FillWidth().Grow(1).Children(func() {
-			ui.Column(c).FillWidth().Gap(10).Children(func() {
+			ui.Column(c).FillWidth().Padding(14, 18, 14, 18).Gap(8).Children(func() {
 				if l.message != "" {
-					ui.Text(c, l.message).FontSize(12).TextColor(ui.RGB(255, 160, 160))
+					ui.Text(c, l.message).FontSize(12).TextColor(ui.RGB(255, 160, 160)).Padding(0, 6)
 				}
 				if strings.TrimSpace(l.query) != "" {
-					launcherLabel(c, i18n.T("搜索结果"))
+					launcherSection(c, i18n.T("搜索结果"), len(results))
 					if len(results) == 0 {
-						if l.loading {
-							launcherLabel(c, i18n.T("正在查找应用…"))
+						if !a.launcherCache.indexed {
+							launcherEmpty(c, i18n.T("正在查找应用…"))
 						} else {
-							launcherLabel(c, i18n.T("没有找到匹配的应用"))
+							launcherEmpty(c, i18n.T("没有找到匹配的应用"))
 						}
 					} else {
 						a.launcherGrid(c, l, results, 0)
 					}
+					ui.Column(c).FillWidth().Height(8)
 				}
-				launcherLabel(c, i18n.T("最近启动"))
+				launcherSection(c, i18n.T("最近启动"), len(l.history))
 				if len(l.history) == 0 {
-					launcherLabel(c, i18n.T("启动过的应用会显示在这里"))
+					launcherEmpty(c, i18n.T("启动过的应用会显示在这里"))
 				} else {
 					a.launcherGrid(c, l, l.history, 1)
 				}
 			})
 		})
-		launcherLabel(c, i18n.T("方向键选择 · Enter 启动 · Esc 关闭"))
+		launcherDivider(c)
+		// Footer: keycaps instead of a sentence.
+		ui.Row(c).Height(40).FillWidth().Padding(0, 22).Gap(18).AlignItems(ui.Center).Justify(ui.End).Shrink(0).Children(func() {
+			launcherHint(c, "↑ ↓ ← →", i18n.T("选择"))
+			launcherHint(c, "Enter", i18n.T("启动"))
+			launcherHint(c, "Ctrl+Shift+Enter", i18n.T("以管理员身份运行"))
+			launcherHint(c, "Esc", i18n.T("关闭"))
+		})
 	})
 }
 
-func launcherLabel(c *ui.Context, text string) {
-	ui.Text(c, text).AlignSelf(ui.Start).FontSize(11).FontWeight(600).TextColor(ui.RGB(203, 220, 231)).Padding(5, 10).Radius(8).Background(ui.RGBA(20, 29, 38, 0.95)).Border(1, ui.RGBA(196, 221, 234, 0.10))
+func launcherDivider(c *ui.Context) {
+	ui.Column(c).FillWidth().Height(1).Shrink(0).Background(launcherHairline)
+}
+
+// launcherSection is a section header: muted title with an item count.
+func launcherSection(c *ui.Context, title string, count int) {
+	ui.Row(c).FillWidth().Padding(0, 6).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, title).FontSize(12).FontWeight(600).TextColor(launcherMuted)
+		if count > 0 {
+			ui.Text(c, fmt.Sprint(count)).FontSize(10).FontWeight(600).TextColor(launcherMuted).Padding(1, 6).Radius(8).Background(ui.RGBA(255, 255, 255, 0.06))
+		}
+	})
+}
+
+// launcherEmpty is a placeholder for a section with nothing to show.
+func launcherEmpty(c *ui.Context, text string) {
+	ui.Column(c).FillWidth().Height(76).Radius(12).Justify(ui.Center).AlignItems(ui.Center).Border(1, launcherHairline).Background(ui.RGBA(255, 255, 255, 0.025)).Children(func() {
+		ui.Text(c, text).FontSize(12).TextColor(launcherMuted)
+	})
+}
+
+func launcherHint(c *ui.Context, key, label string) {
+	ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, key).FontSize(10).FontWeight(600).TextColor(ui.RGB(190, 206, 218)).Padding(2, 6).Radius(5).Background(ui.RGBA(255, 255, 255, 0.07)).Border(1, ui.RGBA(255, 255, 255, 0.10))
+		ui.Text(c, label).FontSize(11).TextColor(launcherMuted)
+	})
 }
 
 func (a *app) launcherGrid(c *ui.Context, l *launcher, items []launcherEntry, section int) {
-	ui.Grid(c).Columns(5).Gap(8).FillWidth().Children(func() {
+	ui.Grid(c).Columns(5).Gap(6).FillWidth().Children(func() {
 		for i, item := range items {
 			item := item
-			b := ui.ButtonBase(c.Key(item.Path)).Height(112).Radius(14).Cursor(ui.CursorPointer).Description(item.Name)
-			top, bottom := ui.RGBA(38, 50, 62, 0.97), ui.RGBA(23, 32, 42, 0.97)
-			edge := ui.RGBA(190, 220, 234, 0.13)
-			if l.selectedSection == section && l.selectedIndex == i {
-				top, bottom = ui.RGBA(67, 119, 147, 0.98), ui.RGBA(38, 75, 99, 0.98)
-				edge = ui.RGBA(160, 218, 238, 0.68)
-			} else if b.Hovered() {
-				top, bottom = ui.RGBA(54, 73, 87, 0.98), ui.RGBA(32, 47, 60, 0.98)
-				edge = ui.RGBA(160, 208, 230, 0.36)
+			selected := l.selectedSection == section && l.selectedIndex == i
+			b := ui.ButtonBase(c.Key(item.Path)).Height(102).Radius(12).Cursor(ui.CursorPointer).Description(item.Name)
+			// Tiles are flat until hovered or selected, so icons carry the grid.
+			switch {
+			case selected:
+				b.Background(ui.RGBA(94, 184, 230, 0.20)).Border(1, ui.RGBA(120, 200, 240, 0.70))
+			case b.Hovered():
+				b.Background(ui.RGBA(255, 255, 255, 0.06)).Border(1, ui.RGBA(255, 255, 255, 0.08))
+			default:
+				b.Border(1, ui.RGBA(255, 255, 255, 0))
 			}
 			if b.Pressed() {
-				top, bottom = bottom, top
+				b.Background(ui.RGBA(94, 184, 230, 0.30))
 			}
-			b.Gradient(top, bottom, 180).Border(1, edge).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.08))
-			if l.selectedSection == section && l.selectedIndex == i && l.scrollSelection {
+			if selected && l.scrollSelection {
 				b.ScrollIntoView()
 				l.scrollSelection = false
 			}
 			b.Children(func() {
-				ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(7).Children(func() {
-					if icon := l.icons[item.Path]; icon != nil {
-						ui.Image(c, icon).Size(42, 42)
-					} else {
-						ui.Column(c).Size(72, 42).Radius(9).Background(ui.RGB(63, 83, 99)).Justify(ui.Center).Children(func() { ui.Text(c, item.Name).FontSize(9).FillWidth().MaxLines(2).TextColor(ink).TextAlign(ui.Center) })
-						a.loadLauncherIcon(l, item)
+				ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(8).Padding(0, 6).Children(func() {
+					if l.iconChecks != nil && !l.iconChecks[item.Path] {
+						l.iconChecks[item.Path] = true
+						a.loadLauncherIcon(item.Path)
 					}
-					ui.Text(c, item.Name).Width(92).Height(30).FontSize(11).TextColor(ink).TextAlign(ui.Center).MaxLines(2).Ellipsis("…")
+					if icon := a.launcherCache.icons[item.Path].bitmap; icon != nil {
+						ui.Image(c, icon).Size(44, 44)
+					} else {
+						ui.Column(c).Size(44, 44).Radius(10).Background(ui.RGB(52, 70, 86)).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, launcherInitial(item.Name)).FontSize(18).FontWeight(600).TextColor(ink)
+						})
+					}
+					name := ui.Text(c, item.Name).Width(90).Height(30).FontSize(11).TextAlign(ui.Center).MaxLines(2).Ellipsis("…")
+					if selected {
+						name.TextColor(ink)
+					} else {
+						name.TextColor(ui.RGB(196, 210, 221))
+					}
 				})
 			})
 			ui.TooltipBase(c, b, func(tip ui.Element) {
@@ -581,62 +696,96 @@ func (a *app) launcherGrid(c *ui.Context, l *launcher, items []launcherEntry, se
 				})
 			})
 			if b.Clicked() {
-				a.launchEntry(l, item)
+				a.launchEntry(l, item, false)
 			}
 		}
 	})
 }
-func (a *app) loadLauncherIcon(l *launcher, item launcherEntry) {
-	if l.iconPending[item.Path] {
+
+// launcherInitial is the placeholder glyph shown until an app icon loads.
+func launcherInitial(name string) string {
+	for _, r := range strings.TrimSpace(name) {
+		return strings.ToUpper(string(r))
+	}
+	return "?"
+}
+
+func (a *app) loadLauncherIcon(path string) {
+	cache := &a.launcherCache
+	if cache.iconPending[path] {
 		return
 	}
-	l.iconPending[item.Path] = true
+	if cache.iconPending == nil {
+		cache.iconPending = make(map[string]bool)
+	}
+	cache.iconPending[path] = true
+	previous := cache.icons[path]
 	go func() {
-		img := launcherIcon(item.Path)
+		icon := checkLauncherIcon(path, previous)
 		mygo.RunOnMain(func() {
-			if a.launcher != l {
+			delete(cache.iconPending, path)
+			if icon.bitmap == previous.bitmap {
 				return
 			}
-			if img != nil {
-				l.icons[item.Path] = ui.NewBitmap(img)
+			if cache.icons == nil {
+				cache.icons = make(map[string]launcherIconData)
 			}
-			l.window.Invalidate()
+			if _, exists := cache.icons[path]; !exists {
+				if len(cache.iconOrder) == 256 {
+					delete(cache.icons, cache.iconOrder[0])
+					cache.iconOrder = cache.iconOrder[1:]
+				}
+				cache.iconOrder = append(cache.iconOrder, path)
+			}
+			cache.icons[path] = icon
+			if a.launcher != nil {
+				a.launcher.window.Invalidate()
+			}
+			if a.switcher != nil {
+				a.switcher.window.Invalidate()
+			}
 		})
 	}()
 }
-func (a *app) launchEntry(l *launcher, item launcherEntry) {
-	var err error
-	if item.ID != "" {
-		err = mygo.Shell.LaunchApp(mygo.InstalledApp{Name: item.Name, Path: item.Path, ID: item.ID})
-	} else {
-		var path, dir *uint16
-		path, err = windows.UTF16PtrFromString(item.Path)
-		if err == nil {
-			dir, err = windows.UTF16PtrFromString(filepath.Dir(item.Path))
-			if err == nil {
-				err = windows.ShellExecute(0, nil, path, nil, dir, 1)
-			}
-		}
-	}
-	if err != nil {
-		l.message = "启动失败：" + err.Error()
-		l.window.Invalidate()
+func (a *app) launchEntry(l *launcher, item launcherEntry, asAdmin bool) {
+	if l.launching {
 		return
 	}
-	l.history = recentLauncherEntry(l.history, item)
-	_ = saveLauncherHistory(l.history)
-	l.window.Close()
+	l.launching = true
+	l.message = ""
+	go func() {
+		err := launchThroughExplorer(item.Path, asAdmin)
+		mygo.RunOnMain(func() {
+			l.launching = false
+			if err != nil {
+				if a.launcher == l {
+					l.message = "启动失败：" + err.Error()
+					l.window.Invalidate()
+				}
+				return
+			}
+			a.launcherCache.history = recentLauncherEntry(a.launcherCache.history, item)
+			_ = saveLauncherHistory(a.launcherCache.history)
+			if a.launcher == l {
+				l.window.Close()
+			}
+		})
+	}()
 }
 
 // Use the same icon that Windows Explorer shows, including packaged apps.
-func launcherIcon(path string) image.Image {
+func checkLauncherIcon(path string, previous launcherIconData) launcherIconData {
 	data, err := mygo.Shell.FileIcon(path, 48)
 	if err != nil {
-		return nil
+		return previous
+	}
+	digest := sha256.Sum256(data)
+	if previous.bitmap != nil && digest == previous.digest {
+		return previous
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil
+		return previous
 	}
-	return img
+	return launcherIconData{bitmap: ui.NewBitmap(img), digest: digest}
 }

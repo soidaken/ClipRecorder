@@ -43,8 +43,8 @@ func windowScale(w *mygo.Window) float64 {
 
 type nativeRect struct{ Left, Top, Right, Bottom int32 }
 
-const recordingBarWidth = 372
-const recordingBarHeight = 92
+const recordingBarWidth = 328
+const recordingBarHeight = 52
 
 // placeRecordingBar puts the bar in a corner of the monitor's work area that
 // the recording does not cover, and returns where it ends up in physical
@@ -101,4 +101,44 @@ func recordingBarPlacement(work image.Rectangle, width, height, margin int, avoi
 	}
 	// A region covering the whole work area leaves no free corner.
 	return first
+}
+
+// physicalWindowRect is where a window is on screen, in physical pixels.
+func physicalWindowRect(w *mygo.Window) image.Rectangle {
+	var r nativeRect
+	user32.NewProc("GetWindowRect").Call(w.NativeHandle(), uintptr(unsafe.Pointer(&r)))
+	return image.Rect(int(r.Left), int(r.Top), int(r.Right), int(r.Bottom))
+}
+
+// workAreaAtCursor is the work area of the monitor under the pointer, in
+// physical pixels.
+func workAreaAtCursor() image.Rectangle {
+	var pt struct{ X, Y int32 }
+	pickerCursor.Call(uintptr(unsafe.Pointer(&pt)))
+	r := nativeRect{pt.X, pt.Y, pt.X + 1, pt.Y + 1}
+	monitor, _, _ := monitorFromRect.Call(uintptr(unsafe.Pointer(&r)), 2)
+	var info struct {
+		Size          uint32
+		Monitor, Work nativeRect
+		Flags         uint32
+	}
+	info.Size = uint32(unsafe.Sizeof(info))
+	if ok, _, _ := getMonitorInfo.Call(monitor, uintptr(unsafe.Pointer(&info))); ok == 0 {
+		return image.Rect(0, 0, 1280, 720)
+	}
+	return image.Rect(int(info.Work.Left), int(info.Work.Top), int(info.Work.Right), int(info.Work.Bottom))
+}
+
+// placeInCorner puts a hidden window of the given logical size in the
+// bottom-right corner of work, after moving it there once so that the size
+// is read at the destination monitor's DPI.
+func placeInCorner(w *mygo.Window, work image.Rectangle, width, height, margin int) image.Rectangle {
+	var placed image.Rectangle
+	for i := 0; i < 2; i++ {
+		scale := windowScale(w)
+		pw, ph, pm := int(float64(width)*scale), int(float64(height)*scale), int(float64(margin)*scale)
+		placed = image.Rect(work.Max.X-pw-pm, work.Max.Y-ph-pm, work.Max.X-pm, work.Max.Y-pm)
+		placePhysical(w, placed)
+	}
+	return placed
 }

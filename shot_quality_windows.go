@@ -4,7 +4,6 @@ import (
 	"cliprecorder/internal/i18n"
 	"image"
 
-	"github.com/egoist/mygo/ui"
 	"golang.org/x/image/draw"
 )
 
@@ -47,30 +46,4 @@ func (q shotQuality) resizeCopy(img image.Image) image.Image {
 	dst := image.NewRGBA(image.Rect(0, 0, max(1, int(float64(b.Dx())*scale)), max(1, int(float64(b.Dy())*scale))))
 	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
 	return dst
-}
-
-// qualityControl is the compact three-way segment for the copy resolution.
-func qualityControl(c *ui.Context, current *shotQuality) {
-	group := ui.Row(c).Padding(3).Gap(2).Radius(9).Background(ui.RGBA(255, 255, 255, 0.05)).
-		Border(1, ui.RGBA(255, 255, 255, 0.08)).Shrink(0)
-	group.Children(func() {
-		for _, level := range []shotQuality{qualityLow, qualityMedium, qualityHigh} {
-			active := *current == level
-			segment := ui.ButtonBase(c).Size(32, 28).Radius(6).Cursor(ui.CursorPointer).FocusRing(false).
-				Label(i18n.T("图片质量") + " " + level.label())
-			fill, color := ui.Transparent, muted
-			if active {
-				fill, color = ice, ui.RGB(24, 35, 45)
-			} else if segment.Hovered() {
-				fill = ui.RGBA(255, 255, 255, 0.08)
-			}
-			segment.Background(fill)
-			segment.Children(func() {
-				ui.Text(c, level.label()).FontSize(12).FontWeight(500).TextColor(color)
-			})
-			if segment.Clicked() {
-				*current = level
-			}
-		}
-	})
 }

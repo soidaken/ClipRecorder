@@ -1,3 +1,4 @@
+param([string]$Version = '1.5.0')
 $ErrorActionPreference = 'Stop'
 
 # Stop only ClipRecorder executables belonging to this project before replacing
@@ -14,7 +15,7 @@ Get-Process | Where-Object {
 
 Push-Location -LiteralPath $projectRoot
 try {
-    go build -trimpath -ldflags '-s -w -H windowsgui' -o dist/ClipRecorder.exe .
+    go build -trimpath -ldflags "-s -w -H windowsgui -X main.appVersion=$Version" -o dist/ClipRecorder.exe .
     if ($LASTEXITCODE -ne 0) {
         throw "go build failed (exit $LASTEXITCODE)"
     }

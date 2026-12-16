@@ -3,6 +3,7 @@ package main
 import (
 	"cliprecorder/internal/i18n"
 	"image"
+	"image/color"
 	"math"
 	"strconv"
 	"strings"
@@ -37,14 +38,20 @@ const (
 	// blurStrength is applied to the shortest side of the blur rectangle, so a
 	// wider box does not blur more than a tall one.
 	blurStrength = 0.075
+	// blackoutShadowAngle is 335° in standard coordinates (right and slightly
+	// down in screen space), cast as a hard 85%-black shadow 3 px away.
+	blackoutShadowAngle  = 335.0
+	blackoutShadowOffset = 3.0
 )
 
 var (
 	// blurDraftColor outlines a blur box while it is dragged: bright yellow,
 	// so it is not mistaken for the red marker.
-	blurDraftColor = ui.RGB(255, 214, 0)
-	penColor       = ui.RGB(229, 57, 53)
-	markerColor    = ui.RGB(229, 57, 53)
+	blurDraftColor      = ui.RGB(255, 214, 0)
+	penColor            = ui.RGB(229, 57, 53)
+	markerColor         = ui.RGB(229, 57, 53)
+	blackoutColor       = ui.RGB(0, 0, 0)
+	blackoutShadowColor = ui.RGBA(0, 0, 0, 0.85)
 )
 
 type annotationKind int
@@ -56,6 +63,8 @@ const (
 	annotationMark
 	annotationText
 	annotationArrow
+	annotationSpotlight
+	annotationBlackout
 )
 
 // annotation is one edit, stored in logical coordinates relative to the
@@ -119,11 +128,6 @@ func (s *selection) undoAnnotation() {
 		s.arrowPending = false
 		return
 	}
-	if s.blurPending {
-		s.blurPending = false
-		s.blurPreview = annotation{}
-		return
-	}
 	if len(s.undoHistory) == 0 {
 		return
 	}
@@ -134,7 +138,7 @@ func (s *selection) undoAnnotation() {
 }
 
 func (s *selection) redoAnnotation() {
-	if s.arrowPending || s.blurPending || len(s.redoHistory) == 0 {
+	if s.arrowPending || len(s.redoHistory) == 0 {
 		return
 	}
 	s.undoHistory = append(s.undoHistory, s.annotationState())
@@ -153,6 +157,8 @@ const (
 	toolMark
 	toolText
 	toolArrow
+	toolSpotlight
+	toolBlackout
 )
 
 func (s *selection) setTool(tool annotationTool) {
@@ -165,8 +171,6 @@ func (s *selection) setTool(tool annotationTool) {
 	s.drawing = false
 	s.textDragging = false
 	s.blurDraft = ui.Rect{}
-	s.blurPending = false
-	s.blurPreview = annotation{}
 	s.arrowPending = false
 	if s.window != nil {
 		s.window.Invalidate()
@@ -181,8 +185,6 @@ func (s *selection) resetAnnotations() {
 	s.textDraft = ""
 	s.numberCount = 0
 	s.blurDraft = ui.Rect{}
-	s.blurPending = false
-	s.blurPreview = annotation{}
 	s.drawing = false
 	s.arrowPending = false
 }
@@ -260,7 +262,7 @@ func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
 		case toolPen:
 			s.saveAnnotationUndo()
 			s.annotations = append(s.annotations, s.coloredAnnotation(annotation{kind: annotationPen, points: [][2]float32{{x, y}}}))
-		case toolBlur, toolMark:
+		case toolBlur, toolMark, toolSpotlight, toolBlackout:
 			s.anchorX, s.anchorY = x, y
 			s.blurDraft = ui.Rect{X: x, Y: y}
 		case toolNumber:
@@ -280,7 +282,7 @@ func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
 			if abs(x-last[0])+abs(y-last[1]) >= 1.5 {
 				stroke.points = append(stroke.points, [2]float32{x, y})
 			}
-		case toolBlur, toolMark:
+		case toolBlur, toolMark, toolSpotlight, toolBlackout:
 			s.blurDraft = s.clampToSelection(ui.Rect{X: min(s.anchorX, x), Y: min(s.anchorY, y), W: abs(s.anchorX - x), H: abs(s.anchorY - y)})
 		}
 		return
@@ -288,16 +290,34 @@ func (s *selection) handleAnnotationInput(x, y float32, pressed, fresh bool) {
 	s.drawing = false
 	switch s.tool {
 	case toolBlur:
+		// Applied at once: Ctrl+Z takes it back, so there is nothing to confirm.
 		if s.blurDraft.W >= 8 && s.blurDraft.H >= 8 {
-			s.blurPending = true
-			s.blurPreview = annotation{kind: annotationBlur, rect: s.blurDraft}
-			s.prepareBlur(&s.blurPreview)
+			edit := annotation{kind: annotationBlur, rect: s.blurDraft}
+			s.prepareBlur(&edit)
+			s.saveAnnotationUndo()
+			s.annotations = append(s.annotations, edit)
+		}
+	case toolSpotlight:
+		box := s.clampToSelection(ui.Rect{X: min(s.anchorX, x), Y: min(s.anchorY, y), W: abs(s.anchorX - x), H: abs(s.anchorY - y)})
+		if box.W >= 8 && box.H >= 8 {
+			s.saveAnnotationUndo()
+			edit := annotation{kind: annotationSpotlight, rect: box}
+			if i := s.spotlightIndex(); i >= 0 {
+				s.annotations[i] = edit
+			} else {
+				s.annotations = append(s.annotations, edit)
+			}
 		}
 	case toolMark:
 		// Any number of region markers, each kept where it was drawn.
 		if s.blurDraft.W >= 8 && s.blurDraft.H >= 8 {
 			s.saveAnnotationUndo()
 			s.annotations = append(s.annotations, s.coloredAnnotation(annotation{kind: annotationMark, rect: s.blurDraft}))
+		}
+	case toolBlackout:
+		if s.blurDraft.W >= 8 && s.blurDraft.H >= 8 {
+			s.saveAnnotationUndo()
+			s.annotations = append(s.annotations, annotation{kind: annotationBlackout, rect: s.blurDraft})
 		}
 	}
 	s.blurDraft = ui.Rect{}
@@ -452,10 +472,16 @@ func clampInt(v, low, high int) int {
 func (s *selection) paintAnnotations(p *ui.Painter) {
 	// The live draft is all there is during the first drag, before anything is
 	// committed, so it has to keep the painter going too.
-	if len(s.annotations) == 0 && !s.blurPending && !s.arrowPending && !(s.drawing && (s.tool == toolBlur || s.tool == toolMark)) {
+	if len(s.annotations) == 0 && !s.arrowPending && !(s.drawing && (s.tool == toolBlur || s.tool == toolMark || s.tool == toolSpotlight || s.tool == toolBlackout)) {
 		return
 	}
 	p.Clip(s.rect, 0, func() {
+		if s.drawing && s.tool == toolSpotlight && s.blurDraft.W > 0 && s.blurDraft.H > 0 {
+			s.paintSpotlight(p, s.blurDraft)
+		} else if i := s.spotlightIndex(); i >= 0 {
+			edit := s.annotations[i]
+			s.paintSpotlight(p, edit.rect)
+		}
 		for _, a := range s.annotations {
 			primary, secondary := annotationColors(a)
 			switch a.kind {
@@ -471,6 +497,8 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 				p.StrokePath(smoothStroke(a.points), penWidth, primary)
 			case annotationBlur:
 				paintBlur(p, a)
+			case annotationBlackout:
+				drawBlackout(p, a.rect)
 
 			case annotationMark:
 				drawDashedRoundedRect(p, a.rect, markCornerRadius, markWidth, markDash, markGap, primary)
@@ -491,10 +519,6 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 		if s.arrowPending {
 			drawAnnotationArrow(p, s.arrowStart, s.arrowEnd, s.primaryColor)
 		}
-		if s.blurPending {
-			paintBlur(p, s.blurPreview)
-			drawDashedRoundedRect(p, s.blurPreview.rect, markCornerRadius, markWidth, markDash, markGap, blurDraftColor)
-		}
 		if s.drawing && s.blurDraft.W > 0 {
 			switch s.tool {
 			case toolBlur:
@@ -503,9 +527,97 @@ func (s *selection) paintAnnotations(p *ui.Painter) {
 				drawDashedRoundedRect(p, s.blurDraft, markCornerRadius, markWidth, markDash, markGap, blurDraftColor)
 			case toolMark:
 				drawDashedRoundedRect(p, s.blurDraft, markCornerRadius, markWidth, markDash, markGap, s.primaryColor)
+			case toolBlackout:
+				drawBlackout(p, s.blurDraft)
+				p.Stroke(s.blurDraft, ui.RGBA(255, 255, 255, 0.45), 0, 1)
 			}
 		}
 	})
+}
+
+const spotlightDimAlpha = 56 // 22% black
+
+func spotlightFeatherPixels(box ui.Rect, scale float64) int {
+	shortSide := float64(min(box.W, box.H)) * scale
+	return min(120, max(1, int(math.Round(shortSide*0.55))))
+}
+
+func (s *selection) spotlightIndex() int {
+	for i, edit := range s.annotations {
+		if edit.kind == annotationSpotlight {
+			return i
+		}
+	}
+	return -1
+}
+
+// Paint the straight edges and radial corners in non-overlapping rectangles.
+func (s *selection) paintSpotlight(p *ui.Painter, box ui.Rect) {
+	scale := max(s.scale, 1)
+	feather := spotlightFeatherPixels(box, scale)
+	f := float32(float64(feather) / scale)
+	// Center the soft transition around the drawn edge, leaving a clear core.
+	inset := f * 0.55
+	x, y := box.X+inset, box.Y+inset
+	r, b := box.X+box.W-inset, box.Y+box.H-inset
+	left, top, right, bottom := x-f, y-f, r+f, b+f
+	clip := s.rect
+	endX, endY := clip.X+clip.W, clip.Y+clip.H
+	dim := ui.Color{A: spotlightDimAlpha}
+	for _, cover := range []ui.Rect{
+		{X: clip.X, Y: clip.Y, W: clip.W, H: top - clip.Y},
+		{X: clip.X, Y: bottom, W: clip.W, H: endY - bottom},
+		{X: clip.X, Y: top, W: left - clip.X, H: bottom - top},
+		{X: right, Y: top, W: endX - right, H: bottom - top},
+	} {
+		if cover.W > 0 && cover.H > 0 {
+			p.Fill(cover, dim, 0)
+		}
+	}
+	var stops [9]ui.GradientStop
+	for i := range stops {
+		at := float32(i) / float32(len(stops)-1)
+		stops[i] = ui.GradientStop{At: at, Color: ui.Color{A: spotlightAlpha(1 - float64(at))}}
+	}
+	for _, edge := range []struct {
+		rect  ui.Rect
+		angle float32
+	}{
+		{ui.Rect{X: x, Y: top, W: r - x, H: f}, 180},
+		{ui.Rect{X: r, Y: y, W: f, H: b - y}, 270},
+		{ui.Rect{X: x, Y: b, W: r - x, H: f}, 0},
+		{ui.Rect{X: left, Y: y, W: f, H: b - y}, 90},
+	} {
+		p.FillGradient(edge.rect, ui.LinearGradient{Stops: stops[:], Angle: edge.angle}, 0)
+	}
+	corner := s.spotlightCorner(feather)
+	p.ImageRegion(corner, ui.Rect{}, ui.Rect{X: left, Y: top, W: f, H: f}, ui.ImageOptions{FlipX: true, FlipY: true})
+	p.ImageRegion(corner, ui.Rect{}, ui.Rect{X: r, Y: top, W: f, H: f}, ui.ImageOptions{FlipY: true})
+	p.ImageRegion(corner, ui.Rect{}, ui.Rect{X: left, Y: b, W: f, H: f}, ui.ImageOptions{FlipX: true})
+	p.ImageRegion(corner, ui.Rect{}, ui.Rect{X: r, Y: b, W: f, H: f}, ui.ImageOptions{})
+}
+
+func spotlightAlpha(distance float64) uint8 {
+	t := min(1, max(0, distance))
+	return uint8(math.Round(spotlightDimAlpha * t * t * (3 - 2*t)))
+}
+
+// Cache one corner and mirror it around the box as the user drags.
+func (s *selection) spotlightCorner(size int) *ui.Bitmap {
+	if size == s.spotlightCornerSize && s.spotlightCornerBitmap != nil {
+		return s.spotlightCornerBitmap
+	}
+	corner := image.NewRGBA(image.Rect(0, 0, size, size))
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			distance := math.Hypot(float64(x)+0.5, float64(y)+0.5)
+			alpha := spotlightAlpha(distance / float64(size))
+			corner.SetRGBA(x, y, color.RGBA{A: alpha})
+		}
+	}
+	s.spotlightCornerBitmap = ui.NewBitmap(corner)
+	s.spotlightCornerSize = size
+	return s.spotlightCornerBitmap
 }
 
 func drawAnnotationArrow(p *ui.Painter, start, end [2]float32, color ui.Color) {
@@ -553,24 +665,6 @@ func paintBlur(p *ui.Painter, a annotation) {
 	}
 }
 
-func (s *selection) toggleBlurPreview() {
-	if !s.blurPending {
-		return
-	}
-	s.blurPreview.outside = !s.blurPreview.outside
-	s.prepareBlur(&s.blurPreview)
-}
-
-func (s *selection) confirmBlurPreview() {
-	if !s.blurPending {
-		return
-	}
-	s.saveAnnotationUndo()
-	s.annotations = append(s.annotations, s.blurPreview)
-	s.blurPending = false
-	s.blurPreview = annotation{}
-}
-
 var annotationTextFont = ui.Font{Family: uiFont, Size: 22, Weight: 700}
 
 func annotationTextSize(text string) (float32, float32) {
@@ -588,89 +682,28 @@ func drawOutlinedAnnotationText(p *ui.Painter, text string, x, y float32, fill b
 	}
 }
 
-// annotationButton is a square icon toggle; the active tool gets the accent
-// tint of the toolbar so the current mode is obvious at a glance.
-func annotationButton(c *ui.Context, tool annotationTool, active bool, badge string) ui.Element {
-	b := ui.ButtonBase(c).Size(32, 32).Radius(9).Cursor(ui.CursorPointer).FocusRing(false)
-	fill, edge := ui.Transparent, ui.Transparent
-	color := muted
-	if active {
-		fill, edge, color = ui.RGBA(185, 221, 246, 0.16), ui.RGBA(185, 221, 246, 0.38), ice
-	} else if b.Hovered() {
-		fill = ui.RGBA(255, 255, 255, 0.08)
-	}
-	b.Background(fill).Border(1, edge)
-	b.DrawOver(func(p *ui.Painter, r ui.Rect) {
-		drawToolIcon(p, r, tool, color)
-		if badge != "" {
-			// A red pill pinned to the corner, separated from the icon by a dark
-			// ring of the toolbar colour, with the count in bold white.
-			font := ui.Font{Family: "Segoe UI", Size: 8, Weight: 700}
-			layout := ui.ShapeText(badge, font, 0)
-			width, _ := layout.Size()
-			pillW, pillH := width+5, float32(10)
-			pill := ui.Rect{X: r.X + r.W - pillW, Y: r.Y, W: pillW, H: pillH}
-			p.Fill(ui.Rect{X: pill.X - 1.2, Y: pill.Y - 1.2, W: pill.W + 2.4, H: pill.H + 2.4}, ui.RGB(20, 26, 33), (pillH+2.4)/2)
-			p.Fill(pill, markerColor, pillH/2)
-			p.TextLayout(layout, pill.X+(pill.W-width)/2, pill.Y+pill.H/2-6, ui.RGB(255, 255, 255))
-		}
-	})
-	return b
-}
-
-func drawToolIcon(p *ui.Painter, r ui.Rect, tool annotationTool, color ui.Color) {
-	cx, cy := r.X+r.W/2, r.Y+r.H/2
+// toolIcon is the Fluent icon of a tool; the toolbar shows its filled
+// weight while the tool is active.
+func toolIcon(tool annotationTool) string {
 	switch tool {
 	case toolText:
-		text := ui.ShapeText("T", ui.Font{Family: "Segoe UI", Size: 20, Weight: 700}, 0)
-		w, h := text.Size()
-		p.TextLayout(text, cx-w/2, cy-h/2, color)
+		return "text_t"
 	case toolPen:
-		var nib ui.Path
-		nib.MoveTo(cx-6.5, cy+6.5).LineTo(cx-5, cy+1).LineTo(cx+3, cy-6.5).LineTo(cx+6.5, cy-3).LineTo(cx-1.5, cy+5).Close()
-		p.StrokePath(&nib, 1.5, color)
-		var tip ui.Path
-		tip.MoveTo(cx-7.5, cy+7.5).LineTo(cx-5.5, cy+7).LineTo(cx-7, cy+5.5).Close()
-		p.FillPath(&tip, color)
+		return "pen"
 	case toolBlur:
-		p.StrokeDashed(ui.Rect{X: cx - 9, Y: cy - 9, W: 18, H: 18}, color, 2, 1.4)
-		cell := float32(4)
-		gap := float32(1.2)
-		for i := 0; i < 2; i++ {
-			for j := 0; j < 2; j++ {
-				r := ui.Rect{X: cx - cell - gap/2 + float32(i)*(cell+gap), Y: cy - cell - gap/2 + float32(j)*(cell+gap), W: cell, H: cell}
-				alpha := float32(0.9)
-				if i+j == 1 {
-					alpha = 0.45
-				} else if i+j == 2 {
-					alpha = 0.6
-				}
-				p.Fill(r, ui.RGBA(242, 245, 248, alpha), 1.5)
-			}
-		}
-	case toolArrow:
-		var shaft ui.Path
-		shaft.MoveTo(cx-7, cy+7).LineTo(cx+3, cy-3)
-		p.StrokePath(&shaft, 1.8, color)
-		var arrow ui.Path
-		arrow.MoveTo(cx+7, cy-7).LineTo(cx+5, cy+1).LineTo(cx-1, cy-5).Close()
-		p.FillPath(&arrow, color)
-	case toolMark:
-		p.StrokeDashed(ui.Rect{X: cx - 8, Y: cy - 6.5, W: 16, H: 13}, color, 4, 1.6)
+		return "blur"
 	case toolNumber:
-		ring := ui.Rect{X: cx - 8, Y: cy - 8, W: 16, H: 16}
-		p.Stroke(ring, color, 8, 1.6)
-		// The "1" is drawn as strokes instead of text, so its ink box is exactly
-		// known and can be centered in the ring: stem, flag and a short base.
-		stemX := cx + 0.9
-		p.Fill(ui.Rect{X: stemX - 1.1, Y: cy - 5.4, W: 2.2, H: 10.8}, color, 1.1)
-		var flag ui.Path
-		flag.MoveTo(stemX-3, cy-2.6).LineTo(stemX, cy-5.4)
-		p.StrokePath(&flag, 1.8, color)
-		var base ui.Path
-		base.MoveTo(stemX-2.4, cy+5.4).LineTo(stemX+1.6, cy+5.4)
-		p.StrokePath(&base, 1.6, color)
+		return "number_circle_1"
+	case toolMark:
+		return "rectangle_landscape"
+	case toolSpotlight:
+		return "spotlight"
+	case toolArrow:
+		return "arrow_up_right"
+	case toolBlackout:
+		return "square_shadow"
 	}
+	return "circle"
 }
 
 func toolLabel(tool annotationTool) string {
@@ -685,10 +718,37 @@ func toolLabel(tool annotationTool) string {
 		return i18n.T("序号标记")
 	case toolMark:
 		return i18n.T("标记区域")
+	case toolSpotlight:
+		return i18n.T("聚光")
 	case toolArrow:
 		return i18n.T("箭头")
+	case toolBlackout:
+		return i18n.T("涂黑")
 	}
 	return ""
+}
+
+func toolTooltip(tool annotationTool) string {
+	switch tool {
+	case toolBlur:
+		return i18n.T("模糊\n仅适合弱化画面，AI 可反推模糊文字；敏感信息请用涂黑")
+	case toolBlackout:
+		return i18n.T("涂黑\n彻底覆盖原像素，AI 无法还原；适合遮挡账号、密钥等敏感信息")
+	}
+	return toolLabel(tool)
+}
+
+// blackoutShadowDelta returns the (dx, dy) offset of the 335° drop shadow in
+// screen coordinates (+X right, +Y down).
+func blackoutShadowDelta() (float32, float32) {
+	rad := blackoutShadowAngle * math.Pi / 180
+	return float32(blackoutShadowOffset * math.Cos(rad)), float32(-blackoutShadowOffset * math.Sin(rad))
+}
+
+func drawBlackout(p *ui.Painter, r ui.Rect) {
+	dx, dy := blackoutShadowDelta()
+	p.Fill(ui.Rect{X: r.X + dx, Y: r.Y + dy, W: r.W, H: r.H}, blackoutShadowColor, 0)
+	p.Fill(r, blackoutColor, 0)
 }
 
 // markerDigitInk is the ink box of each Segoe UI bold digit at markerFontSize:

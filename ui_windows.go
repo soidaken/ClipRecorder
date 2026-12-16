@@ -8,38 +8,56 @@ import (
 
 const uiFont = "Microsoft YaHei UI, Segoe UI, sans-serif"
 
-const recordingPanelHeight float32 = 410
+// latinFont sets digits, shortcuts and other Latin-only text in Windows 11's
+// own face, falling back to Segoe UI on Windows 10.
+const latinFont = "Segoe UI Variable Text, Segoe UI"
+
+// Windows 11 rounds flyouts and panels by 8 px and controls by 4–5 px.
+const (
+	panelRadius   = float32(8)
+	controlRadius = float32(5)
+)
 
 var (
 	ink   = ui.RGB(242, 245, 248)
 	muted = ui.RGB(168, 179, 190)
 	ice   = ui.RGB(185, 221, 246)
 	rim   = ui.RGBA(255, 255, 255, 0.16)
+	// recordRed is the one red of the app: recording, and nothing else.
+	recordRed  = ui.RGB(255, 106, 106)
+	pauseAmber = ui.RGB(245, 189, 65)
+	// panelSurface is the opaque dark of flyouts that sit on the desktop
+	// rather than over a frozen capture.
+	panelSurface = ui.RGB(32, 36, 42)
+	// accentText is the dark text on the accent fill.
+	accentText = ui.RGB(20, 32, 44)
 )
 
 func toolTheme(c *ui.Context) {
 	t := ui.DarkTheme()
-	t.Font, t.FontSize, t.Radius = uiFont, 13, 8
+	t.Font, t.FontSize, t.Radius = uiFont, 13, controlRadius
 	t.Background = ui.Transparent
 	t.Text, t.TextMuted = ink, muted
-	t.Accent, t.AccentText = ice, ui.RGB(24, 35, 45)
+	t.Accent, t.AccentText = ice, accentText
 	t.Focus = ui.RGBA(185, 221, 246, 0.7)
+	t.Surface = ui.RGB(40, 45, 53)
+	t.Inverse, t.InverseText = ui.RGB(52, 58, 66), ink
 	c.SetTheme(t)
 }
 
 func glassPanel(e ui.Element) ui.Element {
-	return e.Radius(16).Material(glass.Glass{Tint: ui.RGBA(22, 28, 35, 0.62)}).
+	return e.Radius(panelRadius).Material(glass.Glass{Tint: ui.RGBA(22, 28, 35, 0.72)}).
 		Border(1, rim).Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.28))
 }
 
-// Keep focus, keyboard activation and pointer handling native to MyGo;
-// only the compact tool appearance is shared here.
+// toolButton is a text button of the dark capture UI; primary ones take the
+// accent fill.
 func toolButton(c *ui.Context, label string, primary, enabled bool) ui.Element {
-	b := ui.ButtonBase(c).Height(36).Padding(0, 16).Gap(8).Radius(8).
-		Disabled(!enabled).Cursor(ui.CursorPointer)
-	fill, edge, color := ui.RGBA(255, 255, 255, 0.06), ui.RGBA(255, 255, 255, 0.1), ink
+	b := ui.ButtonBase(c).Height(32).Padding(0, 14).Gap(6).Radius(controlRadius).
+		Disabled(!enabled).Cursor(ui.CursorPointer).AlignItems(ui.Center)
+	fill, edge, color := ui.RGBA(255, 255, 255, 0.07), ui.RGBA(255, 255, 255, 0.1), ink
 	if primary {
-		fill, edge, color = ice, ui.RGBA(255, 255, 255, 0.35), ui.RGB(24, 35, 45)
+		fill, edge, color = ice, ui.RGBA(255, 255, 255, 0.3), accentText
 	}
 	if !enabled {
 		fill, edge, color = ui.RGBA(255, 255, 255, 0.045), ui.RGBA(255, 255, 255, 0.06), muted
@@ -48,131 +66,152 @@ func toolButton(c *ui.Context, label string, primary, enabled bool) ui.Element {
 	} else if b.Hovered() {
 		fill = fill.Mix(ui.RGB(255, 255, 255), 0.12)
 	}
-	b.Background(fill).Border(1, edge).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.08))
-	b.Children(func() { ui.Text(c, label).FontWeight(500).TextColor(color) })
+	b.Background(fill).Border(1, edge)
+	b.Children(func() { ui.Text(c, label).FontWeight(500).TextColor(color).SingleLine() })
 	return b
 }
 
-// Apply the bound value before drawing so the check mark never lags a click.
-func audioCheckbox(c *ui.Context, checked *bool, label string) {
-	row := ui.CheckboxBase(c, checked).Height(38).Gap(8).Padding(0, 12).
-		Radius(9).Cursor(ui.CursorPointer).FocusRing(false)
-	on := *checked
-	fill, edge := ui.RGBA(255, 255, 255, 0.035), ui.RGBA(255, 255, 255, 0.08)
-	if on {
-		fill, edge = ui.RGBA(185, 221, 246, 0.12), ui.RGBA(185, 221, 246, 0.3)
-	} else if row.Hovered() {
-		fill = ui.RGBA(255, 255, 255, 0.09)
+// accentButton is the one primary action of a toolbar: an icon and a label
+// on the accent fill, as Windows 11 command bars mark theirs.
+func accentButton(c *ui.Context, iconName, label string, enabled bool) ui.Element {
+	b := ui.ButtonBase(c).Height(32).Padding(0, 14, 0, 11).Gap(6).Radius(controlRadius).
+		Disabled(!enabled).Cursor(ui.CursorPointer).AlignItems(ui.Center).Shrink(0)
+	fill, color := ice, accentText
+	if !enabled {
+		fill, color = ui.RGBA(185, 221, 246, 0.3), ui.RGBA(20, 32, 44, 0.6)
+	} else if b.Pressed() {
+		fill = ice.Mix(ui.RGB(0, 0, 0), 0.12)
+	} else if b.Hovered() {
+		fill = ice.Mix(ui.RGB(255, 255, 255), 0.18)
 	}
-	row.Background(fill).Border(1, edge).Children(func() {
-		box := ui.Box(c).Size(16, 16).Radius(4).Shrink(0)
-		if on {
-			box.Background(ice)
-		} else {
-			box.Background(ui.RGBA(0, 0, 0, 0.12)).Border(1, ui.RGBA(255, 255, 255, 0.3))
+	b.Background(fill).Border(1, ui.RGBA(255, 255, 255, 0.3)).Children(func() {
+		if iconName != "" {
+			ui.Icon(c, icon(iconName, true)).Size(16, 16).TextColor(color).PassThrough()
 		}
-		box.DrawOver(func(p *ui.Painter, r ui.Rect) {
-			if on {
-				var check ui.Path
-				check.MoveTo(r.X+4, r.Y+8).LineTo(r.X+7, r.Y+11).LineTo(r.X+12, r.Y+5)
-				p.StrokePath(&check, 1.6, ui.RGB(24, 35, 45))
-			}
-			if row.FocusVisible() {
-				p.FocusRing(r, [4]float32{4, 4, 4, 4})
-			}
-		})
-		ui.Text(c, label).TextColor(ink)
+		ui.Text(c, label).FontWeight(600).TextColor(color).SingleLine().PassThrough()
 	})
+	return b
+}
+
+// toggleChip is an on/off option with an icon, for the recording toolbar:
+// outline icon when off, filled icon in the accent tint when on.
+func toggleChip(c *ui.Context, on *bool, iconName, label string) ui.Element {
+	b := ui.CheckboxBase(c, on).Height(32).Gap(6).Padding(0, 10).Radius(controlRadius).
+		Cursor(ui.CursorPointer).FocusRing(false).Shrink(0).Label(label).AlignItems(ui.Center)
+	fill, color := ui.Transparent, muted
+	if *on {
+		fill, color = ui.RGBA(185, 221, 246, 0.16), ice
+	} else if b.Hovered() {
+		fill = ui.RGBA(255, 255, 255, 0.08)
+	}
+	b.Background(fill).Children(func() {
+		ui.Icon(c, icon(iconName, *on)).Size(18, 18).TextColor(color).PassThrough()
+		ui.Text(c, label).FontSize(12).TextColor(color).SingleLine().PassThrough()
+	})
+	return b
 }
 
 func frameRateControl(c *ui.Context, index *int) {
-	choiceControl(c, index, 88, "30 fps", "60 fps")
+	choiceControl(c, index, 0, "30", "60")
 }
 
 func choiceControl(c *ui.Context, index *int, width float32, labels ...string) {
 	choiceControlEnabled(c, index, width, nil, labels...)
 }
 
+// choiceControlEnabled is a segmented control. A zero width sizes every
+// segment by its label.
 func choiceControlEnabled(c *ui.Context, index *int, width float32, enabled []bool, labels ...string) {
-	ui.Row(c).Padding(3).Gap(3).Radius(9).Background(ui.RGBA(0, 0, 0, 0.18)).Children(func() {
+	ui.Row(c).AlignSelf(ui.Start).Padding(2).Gap(2).Radius(controlRadius + 1).Background(ui.RGBA(0, 0, 0, 0.2)).Shrink(0).Children(func() {
 		for i, label := range labels {
 			active := enabled == nil || enabled[i]
-			b := ui.ButtonBase(c.Key(label)).Size(width, 28).Radius(6).Disabled(!active).Cursor(ui.CursorPointer)
+			b := ui.ButtonBase(c.Key(label)).Height(28).Radius(controlRadius).Disabled(!active).Cursor(ui.CursorPointer).
+				AlignItems(ui.Center).Justify(ui.Center)
+			if width > 0 {
+				b.Width(width)
+			} else {
+				b.Padding(0, 10)
+			}
 			if active && b.Clicked() {
 				*index = i
 			}
 			color := muted
 			if *index == i {
-				b.Background(ui.RGBA(255, 255, 255, 0.13)).Border(1, ui.RGBA(255, 255, 255, 0.12))
+				b.Background(ui.RGBA(255, 255, 255, 0.14))
 				color = ink
 			} else if active && b.Hovered() {
-				b.Background(ui.RGBA(255, 255, 255, 0.05))
+				b.Background(ui.RGBA(255, 255, 255, 0.06))
 			}
 			b.Role(ui.RoleRadio).Checked(*index == i).Children(func() {
-				ui.Text(c, label).Font(uiFont).FontSize(13).TextColor(color)
+				ui.Text(c, label).Font(uiFont).FontSize(12).TextColor(color).SingleLine()
 			})
 		}
 	})
 }
 
-func recordingStopButton(c *ui.Context, enabled bool) ui.Element {
-	b := ui.ButtonBase(c).Size(86, 54).Radius(10).Disabled(!enabled).Cursor(ui.CursorPointer)
-	fill := ui.RGBA(255, 255, 255, 0.07)
-	if enabled && b.Hovered() {
-		fill = ui.RGBA(255, 255, 255, 0.14)
+// recordingPauseButton toggles between Pause (F1) and Resume (F2) on the
+// floating recording bar. While paused, Resume takes the accent fill so the
+// state is clear in peripheral vision.
+func recordingPauseButton(c *ui.Context, paused, enabled bool) ui.Element {
+	iconName, label, key, tip := "pause", i18n.T("暂停"), "F1", i18n.T("暂停录制")+"  F1"
+	if paused {
+		iconName, label, key, tip = "play", i18n.T("继续"), "F2", i18n.T("继续录制")+"  F2"
 	}
+	b := ui.ButtonBase(c).Height(32).Padding(0, 10, 0, 9).Gap(6).Radius(controlRadius).Disabled(!enabled).
+		Cursor(ui.CursorPointer).AlignItems(ui.Center).Shrink(0).Tooltip(tip)
+	fill, edge, fg, keyColor := ui.RGBA(255, 255, 255, 0.08), ui.RGBA(255, 255, 255, 0.12), ink, muted
+	if paused {
+		fill, edge, fg, keyColor = ice, ui.RGBA(255, 255, 255, 0.3), accentText, ui.RGBA(20, 32, 44, 0.7)
+	}
+	if !enabled {
+		fill, edge, fg, keyColor = ui.RGBA(255, 255, 255, 0.045), ui.RGBA(255, 255, 255, 0.06), muted, muted
+	} else if b.Pressed() {
+		fill = fill.Mix(ui.RGB(0, 0, 0), 0.12)
+	} else if b.Hovered() {
+		fill = fill.Mix(ui.RGB(255, 255, 255), 0.14)
+	}
+	b.Background(fill).Border(1, edge).Children(func() {
+		ui.Icon(c, icon(iconName, paused)).Size(15, 15).TextColor(fg).PassThrough()
+		ui.Text(c, label).TextColor(fg).FontWeight(500).SingleLine().PassThrough()
+		ui.Text(c, key).Font(latinFont).FontSize(10).FontWeight(600).TextColor(keyColor).SingleLine().PassThrough()
+	})
+	return b
+}
+
+// recordingStopButton is the Stop of the recording bar: a red square and the
+// word, with the shortcut in its tooltip.
+func recordingStopButton(c *ui.Context, enabled bool) ui.Element {
+	b := ui.ButtonBase(c).Height(32).Padding(0, 12, 0, 10).Gap(7).Radius(controlRadius).Disabled(!enabled).
+		Cursor(ui.CursorPointer).AlignItems(ui.Center).Tooltip(i18n.T("停止录制") + "  Ctrl+Shift+T")
+	fill := ui.RGBA(255, 255, 255, 0.08)
 	if enabled && b.Pressed() {
 		fill = ui.RGBA(255, 255, 255, 0.04)
+	} else if enabled && b.Hovered() {
+		fill = ui.RGBA(255, 255, 255, 0.15)
 	}
-	b.Background(fill).Border(1, ui.RGBA(255, 255, 255, 0.16)).
-		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.09)).Children(func() {
-		ui.Column(c).Gap(3).Children(func() {
-			ui.Row(c).Gap(7).Children(func() {
-				color := ui.RGB(255, 151, 161)
-				if !enabled {
-					color = muted
-				}
-				ui.Box(c).Size(8, 8).Radius(2).Background(color)
-				ui.Text(c, i18n.T("停止")).TextColor(ink).FontWeight(500)
-			})
-			ui.Text(c, "Ctrl+Shift+T").Font("Segoe UI").FontSize(9).TextColor(muted).TextAlign(ui.Center)
-		})
+	b.Background(fill).Border(1, ui.RGBA(255, 255, 255, 0.12)).Children(func() {
+		color := recordRed
+		if !enabled {
+			color = muted
+		}
+		ui.Box(c).Size(10, 10).Radius(2).Background(color)
+		ui.Text(c, i18n.T("停止")).TextColor(ink).FontWeight(500).SingleLine()
 	})
 	return b
 }
 
-// confirmButton is the primary action of the shot toolbar: WeChat green with
-// bold white text, so it stands out from the dark glass around it.
-func confirmButton(c *ui.Context, label string, enabled bool) ui.Element {
-	b := ui.ButtonBase(c).Height(36).Padding(0, 18).Gap(8).Radius(9).
-		Disabled(!enabled).Cursor(ui.CursorPointer)
-	fill, edge, color := ui.RGB(7, 193, 96), ui.RGBA(255, 255, 255, 0.28), ui.RGB(255, 255, 255)
-	if !enabled {
-		fill, edge, color = ui.RGBA(7, 193, 96, 0.35), ui.RGBA(255, 255, 255, 0.12), ui.RGBA(255, 255, 255, 0.6)
-	} else if b.Pressed() {
-		fill = ui.RGB(6, 168, 84)
-	} else if b.Hovered() {
-		fill = ui.RGB(20, 208, 110)
-	}
-	b.Background(fill).Border(1, edge).InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.2))
-	b.Children(func() {
-		ui.Text(c, label).FontWeight(800).FontSize(15).TextColor(color)
-	})
-	return b
-}
-
-// encoderBadge marks the encoder the current parameters will use, next to the
-// bitrate line: hardware in the toolbar accent, software in neutral grey.
+// encoderBadge marks the encoder the current parameters will use: hardware
+// in the toolbar accent, software in neutral grey.
 func encoderBadge(c *ui.Context, hardware bool, detail string) ui.Element {
 	label := i18n.T("软编")
 	fill, edge, color := ui.RGBA(255, 255, 255, 0.06), ui.RGBA(255, 255, 255, 0.12), muted
 	if hardware {
 		label, fill, edge, color = i18n.T("硬编"), ui.RGBA(185, 221, 246, 0.16), ui.RGBA(185, 221, 246, 0.4), ice
 	}
-	b := ui.Row(c).Height(18).Padding(0, 7).Radius(5).Shrink(0).AlignItems(ui.Center).
+	b := ui.Row(c).Height(20).Padding(0, 7).Radius(4).Shrink(0).AlignItems(ui.Center).
 		Background(fill).Border(1, edge)
 	b.Children(func() {
-		ui.Text(c, label).FontSize(10).FontWeight(600).TextColor(color)
+		ui.Text(c, label).FontSize(11).FontWeight(600).TextColor(color).SingleLine()
 	})
 	if detail != "" {
 		b = b.Tooltip(detail)
@@ -180,41 +219,7 @@ func encoderBadge(c *ui.Context, hardware bool, detail string) ui.Element {
 	return b
 }
 
-// pathCheckbox is the small "复制路径" toggle of the shot toolbar. It starts
-// ticked, so text-only inputs get the path; untick it for apps like WPS that
-// paste the path instead of the picture whenever text is on the clipboard.
-func pathCheckbox(c *ui.Context, checked *bool) {
-	shotCheckbox(c, checked, i18n.T("复制路径"))
-}
-
-func shotCheckbox(c *ui.Context, checked *bool, label string) {
-	row := ui.CheckboxBase(c, checked).Height(32).Gap(6).Padding(0, 9).
-		Radius(8).Cursor(ui.CursorPointer).FocusRing(false).Shrink(0).Label(label)
-	on := *checked
-	fill, edge := ui.RGBA(255, 255, 255, 0.03), ui.RGBA(255, 255, 255, 0.08)
-	if on {
-		fill, edge = ui.RGBA(185, 221, 246, 0.14), ui.RGBA(185, 221, 246, 0.34)
-	} else if row.Hovered() {
-		fill = ui.RGBA(255, 255, 255, 0.08)
-	}
-	row.Background(fill).Border(1, edge).Children(func() {
-		box := ui.Box(c).Size(14, 14).Radius(4).Shrink(0)
-		if on {
-			box.Background(ice)
-		} else {
-			box.Background(ui.RGBA(0, 0, 0, 0.12)).Border(1, ui.RGBA(255, 255, 255, 0.28))
-		}
-		box.DrawOver(func(p *ui.Painter, r ui.Rect) {
-			if on {
-				var check ui.Path
-				check.MoveTo(r.X+3, r.Y+7).LineTo(r.X+6, r.Y+10).LineTo(r.X+11, r.Y+4)
-				p.StrokePath(&check, 1.5, ui.RGB(24, 35, 45))
-			}
-		})
-		color := muted
-		if on {
-			color = ice
-		}
-		ui.Text(c, label).FontSize(11.5).TextColor(color).PassThrough()
-	})
+// toolbarSeparator is the hairline between groups of a toolbar.
+func toolbarSeparator(c *ui.Context) {
+	ui.Box(c).Size(1, 20).Shrink(0).Margin(0, 4).Background(ui.RGBA(255, 255, 255, 0.12))
 }
